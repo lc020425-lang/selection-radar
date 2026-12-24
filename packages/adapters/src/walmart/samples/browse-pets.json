@@ -1,0 +1,52 @@
+{
+  "url": "https://www.walmart.com/browse/pets/5440?page=1",
+  "title": "Pets - Walmart.com",
+  "capturedAt": "2026-11-21T02:00:00.000Z",
+  "platform": "walmart",
+  "html": "<html><head><title>Pets - Walmart.com</title></head><body></body></html>",
+  "rawDataStore": null,
+  "nextData": {
+    "props": {
+      "pageProps": {
+        "initialData": {
+          "searchResult": {
+            "itemStacks": [
+              {
+                "itemsV2": [
+                  {
+                    "usItemId": "500100200",
+                    "name": "Orthopedic Dog Bed Washable Cover Large",
+                    "canonicalUrl": "/ip/Orthopedic-Dog-Bed/500100200",
+                    "imageInfo": { "thumbnailUrl": "https://i5.walmartimages.com/asr/sample1.jpeg" },
+                    "priceInfo": { "currentPrice": { "price": 24.97 }, "wasPrice": { "priceString": "$39.99" } },
+                    "numberOfReviews": 812,
+                    "averageRating": 4.4,
+                    "sellerName": "Walmart.com",
+                    "isSponsoredFlag": true,
+                    "badges": {
+                      "flags": [{ "text": "Best seller" }],
+                      "tags": [{ "text": "100+ bought since yesterday" }]
+                    }
+                  },
+                  {
+                    "usItemId": "500100201",
+                    "name": "Multi-Level Cat Tree Tower with Scratching Posts",
+                    "canonicalUrl": "/ip/Cat-Tree-Tower/500100201",
+                    "imageInfo": { "thumbnailUrl": "https://i5.walmartimages.com/asr/sample2.jpeg" },
+                    "priceInfo": { "currentPrice": { "priceString": "$59.00" } },
+                    "numberOfReviews": 145,
+                    "averageRating": 4.1,
+                    "sellerName": "PetHome LLC",
+                    "fulfillmentBadge": "FULFILLED_BY_WALMART",
+                    "badges": { "tags": [{ "text": "In 200+ people's carts" }] }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "responses": []
+}

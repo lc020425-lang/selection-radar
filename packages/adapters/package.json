@@ -1,0 +1,25 @@
+{
+  "name": "@radar/adapters",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/registry.ts",
+    "./temu": "./src/temu/index.ts",
+    "./walmart": "./src/walmart/index.ts",
+    "./ebay": "./src/ebay/index.ts",
+    "./mercadolibre": "./src/mercadolibre/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "inspect": "tsx scripts/inspect.ts"
+  },
+  "dependencies": {
+    "@radar/contracts": "workspace:*",
+    "@radar/domain": "workspace:*"
+  },
+  "devDependencies": {
+    "happy-dom": "^17.1.0"
+  }
+}

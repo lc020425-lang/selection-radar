@@ -1,0 +1,77 @@
+name: selection-radar
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: radar
+      POSTGRES_DB: radar
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请先运行 install.sh 生成 .env}
+      TZ: ${TIMEZONE:-Asia/Shanghai}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "radar", "-d", "radar"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  radar:
+    build:
+      context: .
+      args:
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    image: selection-radar:3
+    restart: unless-stopped
+    shm_size: '1gb'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://radar:${POSTGRES_PASSWORD}@postgres:5432/radar
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-radar}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      TIMEZONE: ${TIMEZONE:-Asia/Shanghai}
+      TRANSLATOR_URL: ${TRANSLATOR_URL:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+    volumes:
+      - profiles:/app/data/profiles
+    ports:
+      # 默认只监听本机；若无域名直连公网 IP 可设 RADAR_BIND=0.0.0.0，有域名建议用 --profile https
+      - "${RADAR_BIND:-127.0.0.1}:${RADAR_PORT:-3380}:3380"
+
+  # 可选：本地标题翻译（腾讯 Hy-MT2 1.8B，首次启动下载约 1.1 GB 模型）
+  translator:
+    profiles: ["translate"]
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:5b43086e3ba7ea5794d72904654f6cd41224a9b1c6ac0398f4940ee380d30f23
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "/opt/radar/translator.sh"]
+    volumes:
+      - models:/models
+      - ./deploy/translator.sh:/opt/radar/translator.sh:ro
+
+  # 可选：自动申请 HTTPS 证书的网关
+  gateway:
+    profiles: ["https"]
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - radar
+    environment:
+      RADAR_DOMAIN: ${RADAR_DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  profiles:
+  models:
+  caddy_data:
+  caddy_config:

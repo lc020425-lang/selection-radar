@@ -1,0 +1,4 @@
+{$RADAR_DOMAIN} {
+	encode gzip
+	reverse_proxy radar:3380
+}

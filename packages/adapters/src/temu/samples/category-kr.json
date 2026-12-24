@@ -1,0 +1,41 @@
+{
+  "url": "https://www.temu.com/kr-en/pet-supplies-o3-320.html",
+  "title": "Pet Supplies - Temu",
+  "capturedAt": "2026-11-21T02:00:00.000Z",
+  "platform": "temu",
+  "html": "<html lang=\"en-KR\"><head><title>Pet Supplies - Temu</title></head><body></body></html>",
+  "rawDataStore": null,
+  "nextData": null,
+  "responses": [
+    {
+      "url": "https://www.temu.com/api/poppy/v1/opt_goods_list",
+      "at": "2026-11-21T02:00:00.000Z",
+      "json": {
+        "result": {
+          "data": {
+            "goods_list": [
+              {
+                "goods_id": "601099512345678",
+                "title": "360도 파노라마 팝업 롤링 고양이 텐트",
+                "hdThumbUrl": "https://img.kwcdn.com/product/sample-1.jpg",
+                "seo_link_url": "/kr-en/cat-tent-g-601099512345678.html",
+                "price_info": { "price": 34900, "currency": "KRW" },
+                "sales_tip": "1.2만+ sold",
+                "comment": { "commentNumTips": "1,234", "goodsScore": 4.7 },
+                "mall_id": 9988
+              },
+              {
+                "goodsId": "601099500000001",
+                "title": "KEMORELA 304 스테인리스 반려견 식기",
+                "thumbUrl": "https://img.kwcdn.com/product/sample-2.jpg",
+                "priceInfo": { "price": 15900, "currency": "KRW", "priceStr": "₩15,900" },
+                "salesTip": "100K+ sold",
+                "tagsInfo": { "adTags": [{ "text": "Ad" }] }
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
