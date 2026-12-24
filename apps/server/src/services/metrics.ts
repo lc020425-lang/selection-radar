@@ -33,7 +33,7 @@ async function today(db: Queryable, timeZone: string): Promise<string> {
   return rows[0]!.d;
 }
 
-async function loadDayAggregates(db: Queryable, productId: number, since: string): Promise<DayAggregate[]> {
+async function loadDayAggregates(db: Queryable, productId: number, since: string, paused: boolean): Promise<DayAggregate[]> {
   const { rows } = await db.query<DayRow>(
     `SELECT obs_date AS day,
             max(sold) FILTER (WHERE sold_precision = 'exact' AND NOT sold_capped) AS exact_sold,
@@ -44,8 +44,11 @@ async function loadDayAggregates(db: Queryable, productId: number, since: string
             (array_agg(price_usd ORDER BY observed_at DESC) FILTER (WHERE price_usd IS NOT NULL))[1] AS price_usd
      FROM observations
      WHERE product_id = $1 AND obs_date >= $2::date
+       AND (NOT $3::boolean OR run_id IS NULL OR EXISTS (
+         SELECT FROM runs r WHERE r.id=observations.run_id AND r.status='succeeded'
+       ))
      GROUP BY obs_date ORDER BY obs_date`,
-    [productId, since],
+    [productId, since, paused],
   );
   return rows.map((r) => ({
     day: r.day,
@@ -64,6 +67,7 @@ async function loadDayAggregates(db: Queryable, productId: number, since: string
 }
 
 interface RankRow {
+  is_current?: boolean;
   weekly_executor: string | null;
   interval_hours: number;
   track_id: number;
@@ -89,6 +93,30 @@ async function pickRank(db: Queryable, productId: number, todayDay: string): Pro
   return recent.sort((a, b) => a.rank - b.rank)[0]!;
 }
 
+/** A paused product keeps its last complete appearance, even after a later partial run.
+ * Prefer a track whose latest complete list still contains it. Do not age out stopped markets. */
+async function pickPausedRank(db: Queryable, productId: number): Promise<RankRow | null> {
+  const { rows } = await db.query<RankRow>(
+    `WITH appearances AS (
+       SELECT DISTINCT ON (rr.track_id) rr.track_id,rr.run_id,rr.rank,rr.natural_rank,rr.rank_date,r.finished_at
+       FROM run_ranks rr JOIN runs r ON r.id=rr.run_id AND r.track_id=rr.track_id
+       WHERE rr.product_id=$1 AND r.status='succeeded'
+       ORDER BY rr.track_id,r.finished_at DESC NULLS LAST,r.leased_at DESC,r.id DESC
+     )
+     SELECT a.*,t.weekly_executor,t.interval_hours,t.target_count,t.review_to_sale_ratio,
+            (a.run_id=latest.id) AS is_current
+     FROM appearances a JOIN tracks t ON t.id=a.track_id
+     CROSS JOIN LATERAL (
+       SELECT id FROM runs WHERE track_id=a.track_id AND status='succeeded'
+       ORDER BY finished_at DESC NULLS LAST,leased_at DESC,id DESC LIMIT 1
+     ) latest
+     ORDER BY is_current DESC, CASE WHEN a.run_id=latest.id THEN a.rank END,
+              a.finished_at DESC NULLS LAST,a.rank,a.track_id LIMIT 1`,
+    [productId],
+  );
+  return rows[0] ?? null;
+}
+
 export async function recomputeProduct(
   db: Db,
   productId: number,
@@ -97,7 +125,6 @@ export async function recomputeProduct(
 ): Promise<void> {
   const { rows: prodRows } = await db.query<{
     last_day: string;
-    best_rank: number | null;
     last_seen_at: Date;
     metrics_at: Date | null;
     listed_at: Date | null;
@@ -110,21 +137,21 @@ export async function recomputeProduct(
     badges: string[];
     recent_sold: { value?: number; precision?: string; days?: number } | null;
   }>(
-    'SELECT (last_seen_at AT TIME ZONE $2)::date AS last_day, last_seen_at, metrics_at,best_rank, listed_at, first_seen_at, platform, site, reviews, rating, seller_type, badges, recent_sold FROM products WHERE id = $1',
+    'SELECT (last_seen_at AT TIME ZONE $2)::date AS last_day, last_seen_at, metrics_at, listed_at, first_seen_at, platform, site, reviews, rating, seller_type, badges, recent_sold FROM products WHERE id = $1',
     [productId, timeZone],
   );
   const p = prodRows[0];
   if (!p) return;
 
   const paused = isTargetPaused(policy(db), p.platform, p.site);
-  if (paused && p.best_rank != null && p.metrics_at && p.metrics_at >= p.last_seen_at) return;
   const todayDay = paused ? p.last_day : await today(db, timeZone);
   const since = addDays(todayDay, -HISTORY_DAYS);
-  const days = await loadDayAggregates(db, productId, since);
+  const frozen = paused && p.metrics_at != null;
+  const days = frozen ? [] : await loadDayAggregates(db, productId, since, paused);
   const series = buildDailySeries(days, { maxGapDays: MAX_GAP_DAYS });
 
   const anchorDay = days.at(-1)?.day ?? p.last_day ?? todayDay;
-  const rank = await pickRank(db, productId, anchorDay);
+  const rank = paused ? await pickPausedRank(db, productId) : await pickRank(db, productId, anchorDay);
   let intervalDays: number | null = null;
   const weekly = rank && (rank.weekly_executor != null || rank.interval_hours >= 120);
   if (weekly) {
@@ -157,12 +184,12 @@ export async function recomputeProduct(
        ORDER BY abs((r.leased_at AT TIME ZONE $4)::date-($2::date+1)),r.finished_at DESC LIMIT 1`,
       [rank.track_id, addDays(rank.rank_date, -8), addDays(rank.rank_date, -6), timeZone, productId],
     );
-    let w = weekAgo.rows[0];
+    let w = paused ? undefined : weekAgo.rows[0];
     const nearby = complete.rows[0];
     let previousComplete = !!nearby;
     if (nearby) {
       intervalDays = diffDays(rank.rank_date, nearby.day);
-      if (weekly) w = nearby.rank != null ? { rank: nearby.rank, rank_date: nearby.day } : undefined;
+      if (weekly || paused) w = nearby.rank != null ? { rank: nearby.rank, rank_date: nearby.day } : undefined;
     }
     if (!previousComplete && weekly) {
       const prior = await db.query<{ rank: number | null; rank_date: string }>(
@@ -188,6 +215,20 @@ export async function recomputeProduct(
     });
   }
 
+  // A dropped item gets no new observation, so metrics_at cannot prove membership.
+  // Repair rank fields only. Previously published daily rows, sales and score stay frozen.
+  if (frozen) {
+    await db.query(
+      `UPDATE products SET best_rank=$2,best_natural_rank=$3,rank_track_id=$4,in_top=$5,
+         rank_delta_7d=$6,rank_new_entry=$7,rank_interval_days=$8
+       WHERE id=$1 AND (best_rank,best_natural_rank,rank_track_id,in_top,rank_delta_7d,rank_new_entry,rank_interval_days)
+         IS DISTINCT FROM ($2::int,$3::int,$4::bigint,$5::boolean,$6::int,$7::boolean,$8::int)`,
+      [productId, rank?.rank ?? null, rank?.natural_rank ?? null, rank?.track_id ?? null,
+       rank?.is_current ?? false, delta.delta7d, delta.newEntry, intervalDays],
+    );
+    return;
+  }
+
   // 在榜：出现在它上过榜的任意任务「最近一次完整运行」里
   const inTopRes = await db.query<{ in_top: boolean; tracking_since: Date | null }>(
     `WITH my_tracks AS (
@@ -202,7 +243,7 @@ export async function recomputeProduct(
        (SELECT min(r.finished_at) FROM runs r WHERE r.track_id IN (SELECT track_id FROM my_tracks) AND r.status = 'succeeded') AS tracking_since`,
     [productId],
   );
-  const inTop = inTopRes.rows[0]?.in_top ?? false;
+  const inTop = paused ? rank?.is_current ?? false : inTopRes.rows[0]?.in_top ?? false;
   const trackingSince = inTopRes.rows[0]?.tracking_since ?? null;
 
   const now = paused ? p.last_seen_at : new Date();
@@ -244,7 +285,7 @@ export async function recomputeProduct(
     badges: p.badges,
   });
 
-  await db.query('DELETE FROM product_daily WHERE product_id = $1 AND day >= $2::date', [productId, since]);
+  if (!paused) await db.query('DELETE FROM product_daily WHERE product_id = $1 AND day >= $2::date', [productId, since]);
   if (series.length) {
     await db.query(
       `INSERT INTO product_daily (product_id, day, sold_total, sold_precision, daily_sold, daily_precision,
