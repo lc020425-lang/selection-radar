@@ -22,7 +22,7 @@ export function startJobs(db: Db, config: Config): () => void {
     {
       name: 'weekly',
       everyMs: 60_000,
-      lockId: 7301108,
+      lockId: 7301109,
       run: async () => {
         if (config.weeklyEnabled) await planWeek(db, config.timeZone);
       },
