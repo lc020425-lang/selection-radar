@@ -94,3 +94,13 @@ it('keeps the legacy remote queue and old report routes closed in hub mode even 
   expect((await env.app.inject({ url: '/api/scraper/config', headers: web() })).json().hubWorkerToken).toBe('');
   expect((await env.db.query('SELECT FROM runs')).rowCount).toBe(0);
 });
+
+it('forbids browser-only account actions on a hub before opening a profile', async () => {
+  env.config.disableLocalScraper = true;
+  for (const path of ['login-session','import-cookies']) {
+    const res = await env.app.inject({
+      method: 'POST', url: '/api/accounts/1/' + path, headers: web(), payload: {},
+    });
+    expect(res.statusCode).toBe(403);
+  }
+});

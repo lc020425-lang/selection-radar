@@ -38,6 +38,9 @@ export async function pauseMarket(tx: Tx, market: Market, reason: string, second
   );
 }
 
+export const heldMarketsSql = `SELECT s.value->>'platform' AS platform, s.value->>'site' AS site
+  FROM settings s WHERE s.key LIKE '${prefix}%' AND ${active}`;
+
 export async function pausedMarkets(db: Queryable) {
   const { rows } = await db.query(
     `SELECT s.value->>'platform' AS platform, s.value->>'site' AS site,

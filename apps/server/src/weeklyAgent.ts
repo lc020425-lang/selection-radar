@@ -81,6 +81,7 @@ export async function runWeeklyAgent(
   let reasonCode = 'collector_error';
   let permanent = false;
   let retryAfterSeconds: number | undefined;
+  let restricted = false;
   try {
     const result = await collect({
       platform: spec.platform,
@@ -95,6 +96,7 @@ export async function runWeeklyAgent(
     });
     if (result.reason === 'blocked' || result.transientIpBlock || result.httpStatus) {
       failure = 'incomplete';
+      restricted = true;
       onPause?.(spec.platform);
       reasonCode = result.httpStatus === 429 ? 'http_429' : result.httpStatus === 403 ? 'http_403' : 'challenge';
       retryAfterSeconds = result.retryAfterSeconds;
@@ -134,6 +136,7 @@ export async function runWeeklyAgent(
     if (/403|429|challenge|captcha|forbidden/i.test(String((err as Error)?.message))) {
       permanent = true;
       reasonCode = 'blocked';
+      restricted = true;
       onPause?.(spec.platform);
     }
     // Never log raw collector exceptions or send them to the hub.
@@ -141,9 +144,13 @@ export async function runWeeklyAgent(
     clearInterval(timer);
     await pending;
   }
-  if (cancelled()) return 'lease-lost';
-  await renew();
-  if (cancelled()) return 'lease-lost';
+  // A concurrent 429 can already be rejecting renewals. Report a stricter
+  // restriction under the original lease and let the hub fence stale reports.
+  if (!restricted) {
+    if (cancelled()) return 'lease-lost';
+    await renew();
+    if (cancelled()) return 'lease-lost';
+  }
   if (!body) {
     await post('fail', { ...key, reasonCode, permanent, retryAfterSeconds });
     return failure;
@@ -170,14 +177,14 @@ export async function runWeeklyAgentDrain(
   const now = options.now ?? Date.now;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const lastPlatformFinishMs = new Map<Platform, number>();
-  const paused = new Set<Platform>();
+  let sawRestriction = false;
   let count = 0;
   while (count < limit) {
-    const exclude = new Set(paused);
+    const exclude = new Set<Platform>();
     let wait = Infinity;
     for (const [p, end] of lastPlatformFinishMs) {
       const left = end + 1000 * (p === 'amazon' ? Math.max(20, pace) : pace) - now();
-      if (left > 0 && !paused.has(p)) {
+      if (left > 0) {
         exclude.add(p);
         wait = Math.min(wait, left);
       }
@@ -192,10 +199,11 @@ export async function runWeeklyAgentDrain(
       (p) => {
         platform = p;
       },
-      (p) => paused.add(p),
+      () => { sawRestriction = true; },
     );
-    if (status === 'idle' || status === 'paused') {
-      if (!Number.isFinite(wait)) return status === 'paused' || paused.size ? 'drain-paused' : 'drain-complete';
+    if (status === 'paused') return 'drain-paused';
+    if (status === 'idle') {
+      if (!Number.isFinite(wait)) return sawRestriction ? 'drain-paused' : 'drain-complete';
       await sleep(Math.min(wait, 15000));
       continue;
     }
@@ -203,5 +211,5 @@ export async function runWeeklyAgentDrain(
     lastPlatformFinishMs.set(platform, now());
     count++;
   }
-  return paused.size ? 'drain-paused' : 'drain-limit';
+  return sawRestriction ? 'drain-paused' : 'drain-limit';
 }

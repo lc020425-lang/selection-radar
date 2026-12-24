@@ -16,6 +16,7 @@ import type {
 import { chromium, type Browser, type BrowserContext, type Dialog, type Page } from 'patchright';
 import type { Queryable } from '../db';
 import { conflict, gone, notFound } from '../http';
+import { policy } from '../config';
 import { parseProxySpec } from '../services/proxySpec';
 import type { StoredScraperConfig } from './config';
 import { createLocalSocksBridge, type LocalProxyBridge } from './socksBridge';
@@ -877,6 +878,7 @@ export function shouldStartWindowMinimized(opts: {
 }
 
 export async function launchManagedBrowserWindow(opts: LaunchManagedBrowserOptions): Promise<ManagedWindowRecord> {
+  if (opts.db && policy(opts.db).disableLocalScraper) throw conflict('本机采集已禁用');
   // 方案 2：Temu 高风控页面（默认仅 mall.html 店铺页，可选全部 Temu）优先通过 CDP 接管本机日常 Chrome
   // 只新建 1 个临时标签页，任务结束只关该标签并断开 CDP，绝不碰用户原有标签或进程；若本机 Chrome 未开则自动平滑回退到常规 Patchright
   if (opts.kind === 'scrape' && shouldUseTemuCdp(opts.config, opts.platform, opts.targetUrl)) {

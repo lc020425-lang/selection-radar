@@ -126,3 +126,49 @@ it('keeps a restricted market closed to legacy leases, passive writes and defaul
   expect(purge.statusCode).toBe(200);
   expect((await env.db.query('SELECT external_id FROM products')).rows).toEqual([{ external_id: 'existing' }]);
 });
+
+it('persists a stricter 403 received while a concurrent worker has just started a timed 429 pause', async () => {
+  const url = await env.app.listen({ host: 'localhost', port: 0 });
+  const a = await claim();
+  const status = await runWeeklyAgentDrain('http://localhost:' + new URL(url).port, token, async () => {
+    const timed = await post('fail', { ...key(a), reasonCode: 'http_429', retryAfterSeconds: 3600 });
+    expect(timed.json().retrying).toBe(true);
+    return { items: [], reason: 'blocked', source: 'dom', pages: 1, message: null, httpStatus: 403 };
+  }, { limit: 1 });
+  expect(status).toBe('drain-paused');
+  expect((await admin('status')).json().pausedMarkets).toMatchObject([
+    { platform: 'mercadolibre', site: 'MX', reasonCode: 'http_403', retryAt: null },
+  ]);
+});
+
+it('continues an independent site during the same drain, while never collecting a second blocked page', async () => {
+  const url = await env.app.listen({ host: 'localhost', port: 0 });
+  await addTrack('BR');
+  let time = 0;
+  const sites: string[] = [];
+  const result = await runWeeklyAgentDrain('http://localhost:' + new URL(url).port, token, async (input) => {
+    sites.push(input.site);
+    return input.site === 'MX'
+      ? { items: [], reason: 'blocked', source: 'dom', pages: 1, message: null, httpStatus: 403 }
+      : { items: [obs('legitimate', 1, 0)], reason: 'target_reached', source: 'dom', pages: 1, message: null };
+  }, { limit: 3, pace: 8, now: () => time, sleep: async (ms) => { time += ms; } });
+  expect(result).toBe('drain-paused');
+  expect(sites).toEqual(['MX', 'BR']);
+  expect(time).toBeGreaterThanOrEqual(8000);
+});
+
+it('protects the original held market and receipts after the last track is reassigned to another site', async () => {
+  const a = await claim();
+  expect((await post('ingest', { ...key(a), platform: a.spec.platform, site: a.spec.site, pageUrl: a.spec.url,
+    complete: true, source: 'dom', items: [obs('original-mx', 1, 0)] })).statusCode).toBe(200);
+  const other = await claim();
+  expect((await post('fail', { ...key(other), reasonCode: 'challenge' })).statusCode).toBe(200);
+  await env.db.query("UPDATE tracks SET site='BR'");
+  const purge = await env.app.inject({ method: 'POST', url: '/api/maintenance/purge', headers: web(),
+    payload: { confirm: '清空采集数据' } });
+  expect(purge.statusCode).toBe(200);
+  for (const table of ['products','observations','run_ranks','runs']) {
+    expect((await env.db.query('SELECT FROM ' + table)).rowCount).toBe(1);
+  }
+  expect((await env.db.query('SELECT FROM weekly_tasks')).rowCount).toBe(2);
+});

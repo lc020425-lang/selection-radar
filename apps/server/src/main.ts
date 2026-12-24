@@ -1,6 +1,6 @@
 import { buildApp } from './app';
 import { ensureAdmin } from './auth/guards';
-import { loadConfig } from './config';
+import { legacyWorkerDisabled, loadConfig } from './config';
 import { createPool, migrate } from './db';
 import { startJobs } from './jobs';
 import { shutdownAllManagedWindows } from './scraper/browserManager';
@@ -46,7 +46,8 @@ async function main() {
   const app = await buildApp({ db, config });
   const stopJobs = config.disableJobs ? () => undefined : startJobs(db, config);
   const stopWorker =
-    config.disableJobs || config.disableLocalScraper ? () => undefined : startRemoteWorkerDaemon(db);
+    config.disableJobs || config.disableLocalScraper || legacyWorkerDisabled(config)
+      ? () => undefined : startRemoteWorkerDaemon(db);
   await app.listen({ host: config.host, port: config.port });
   console.info(`[radar] listening on http://${config.host}:${config.port}`);
 

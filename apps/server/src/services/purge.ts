@@ -1,6 +1,6 @@
 import { allowedSql, pausedKeys, type Config } from '../config';
 import { withTx, type Db } from '../db';
-import { marketPausedSql } from '../marketPause';
+import { heldMarketsSql } from '../marketPause';
 
 export function purgeCollection(db: Db, config: Config, includePaused: boolean) {
   return withTx(db, async (tx) => {
@@ -12,11 +12,14 @@ export function purgeCollection(db: Db, config: Config, includePaused: boolean) 
  SELECT platform,site FROM runs WHERE status='leased'
  UNION SELECT t.platform,t.site FROM tracks t JOIN weekly_tasks q ON q.track_id=t.id
  WHERE q.outcome IS NULL AND q.expires_at>clock_timestamp()
- UNION SELECT t.platform,t.site FROM tracks t WHERE ${marketPausedSql('t')}`);
+ UNION SELECT q.spec->>'platform',q.spec->>'site' FROM weekly_tasks q
+ WHERE q.outcome IS NULL AND q.expires_at>clock_timestamp()
+ UNION ${heldMarketsSql}`);
     const removable = (a: string) => `${allowedSql(a, '$1')} AND NOT EXISTS
  (SELECT FROM protected_markets m WHERE m.platform=${a}.platform AND m.site=${a}.site)`;
     await tx.query(
       `DELETE FROM weekly_tasks q USING tracks t WHERE t.id=q.track_id AND ${removable('t')}
+ AND EXISTS (SELECT FROM jsonb_to_record(q.spec) AS original(platform text,site text) WHERE ${removable('original')})
  AND (q.outcome IS NOT NULL OR q.expires_at IS NULL OR q.expires_at<=clock_timestamp())`,
       [paused],
     );

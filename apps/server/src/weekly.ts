@@ -84,21 +84,27 @@ const failRequestSchema = lease
   .strict();
 
 async function claim(db: Db, zone: string, w: Worker, exclude: string[]) {
+  // Keep platform cooldown separate from a single market's durable hold. An empty
+  // claim must tell drain whether another site can run after its normal cooldown.
+  const claimable = `${current} AND q.outcome IS NULL AND (q.expires_at IS NULL OR q.expires_at<=clock_timestamp())
+    AND (q.retry_after IS NULL OR q.retry_after<=clock_timestamp())
+    AND ${allowedSql('t', '$4')} AND NOT ${marketPausedSql('t')}`;
+  const args = [zone, w.id, w.executor, pausedKeys(policy(db)), exclude];
   return withTx(db, async (tx) => {
     const { rows } = await tx.query<{ run_id: string; spec: Spec }>(
       `SELECT q.run_id,q.spec FROM weekly_tasks q JOIN tracks t ON t.id=q.track_id
-       WHERE ${current} AND q.outcome IS NULL AND (q.expires_at IS NULL OR q.expires_at<=clock_timestamp())
-         AND (q.retry_after IS NULL OR q.retry_after<=clock_timestamp())
-         AND NOT (t.platform=ANY($4::text[])) AND ${allowedSql('t', '$5')} AND NOT ${marketPausedSql('t')}
+       WHERE ${claimable} AND NOT (t.platform=ANY($5::text[]))
        ORDER BY t.priority DESC,q.attempts,q.track_id LIMIT 1 FOR UPDATE OF q,t SKIP LOCKED`,
-      [zone, w.id, w.executor, exclude, pausedKeys(policy(db))],
+      args,
     );
     const candidate = rows[0];
     if (!candidate) {
       const held = await tx.query(
-        `SELECT FROM tracks t WHERE t.weekly_worker=$1 AND t.weekly_executor=$2
-          AND t.enabled AND t.archived_at IS NULL AND ${marketPausedSql('t')} LIMIT 1`,
-        [w.id, w.executor],
+        `SELECT FROM tracks t WHERE t.weekly_worker=$2 AND t.weekly_executor=$3
+          AND t.enabled AND t.archived_at IS NULL AND ${marketPausedSql('t')}
+          AND NOT EXISTS (SELECT FROM weekly_tasks q JOIN tracks t ON t.id=q.track_id
+                          WHERE ${claimable} AND t.platform=ANY($5::text[])) LIMIT 1`,
+        args,
       );
       return held.rowCount ? { task: null, paused: true } : { task: null };
     }
@@ -279,8 +285,9 @@ const assignment = z
   .strict();
 
 export function registerWeeklyAdmin(app: FastifyInstance, db: Db, config: Config) {
-  app.get('/api/weekly/status', async () => {
-    const { rows } = await db.query(
+  app.get('/api/weekly/status', async () => withTx(db, async (tx) => {
+    await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    const { rows } = await tx.query(
       `SELECT ${week} AS "weekStart",q.run_id AS "runId",q.track_id AS "trackId",
  t.platform,t.site,q.executor,q.worker,q.attempts,q.retry_after AS "retryAfter",q.actual_count AS "actualCount",
  q.exhausted,q.last_error_code AS "lastErrorCode",q.expires_at AS "expiresAt",
@@ -295,10 +302,10 @@ export function registerWeeklyAdmin(app: FastifyInstance, db: Db, config: Config
     const counts = { pending: 0, leased: 0, retryWait: 0, published: 0, failed: 0, paused: 0 };
     for (const row of rows) counts[row.state as keyof typeof counts]++;
     const weekStart =
-      rows[0]?.weekStart ?? (await db.query(`SELECT ${week} AS day`, [config.timeZone])).rows[0].day;
+      rows[0]?.weekStart ?? (await tx.query(`SELECT ${week} AS day`, [config.timeZone])).rows[0].day;
     return { weekStart, weeklyEnabled: !!config.weeklyEnabled, counts, tasks: rows,
-      pausedMarkets: await pausedMarkets(db), pausedTargets: pausedKeys(config) };
-  });
+      pausedMarkets: await pausedMarkets(tx), pausedTargets: pausedKeys(config) };
+  }));
   app.post('/api/weekly/markets/resume', async (req) => {
     const body = parse(z.object({
       platform: platformSchema, site: siteSchema, pauseId: z.string().uuid(), confirm: z.literal(true),
