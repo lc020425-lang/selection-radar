@@ -1,0 +1,108 @@
+import { collectorConfigSchema } from '@radar/contracts';
+import { z } from 'zod';
+import { directJsonPost } from './scraper/directHttp';
+import type { ScrapeExecutionInput, ScrapeExecutionResult } from './scraper/patchrightEngine';
+import { lease, snapshot, specSchema, matchesSpec } from './weeklyContract';
+
+const renewal = z.object({ expiresAt: z.string().datetime() });
+const taskSchema = lease.extend({
+  expiresAt: renewal.shape.expiresAt,
+  spec: specSchema,
+  collector: collectorConfigSchema,
+});
+const claim = z.object({ task: taskSchema.nullable() });
+type Collect = (
+  input: Pick<
+    ScrapeExecutionInput,
+    'platform' | 'site' | 'url' | 'targetCount' | 'maxPages' | 'runId' | 'riskKeywords' | 'pacing' | 'isCancelled'
+  >,
+) => Promise<ScrapeExecutionResult>;
+
+// Exactly one claim. No background legacy dispatcher and no retry after an ambiguous write.
+export async function runWeeklyAgent(hub: string, token: string, collect: Collect, heartbeatMs = 60_000) {
+  const base = new URL(hub);
+  if (
+    (base.protocol !== 'https:' && !(base.protocol === 'http:' && base.hostname === 'localhost')) ||
+    base.username ||
+    base.password ||
+    base.search ||
+    base.hash ||
+    base.pathname !== '/' ||
+    !/^[A-Za-z0-9_-]{32,128}$/.test(token)
+  )
+    throw Error('Invalid weekly configuration');
+  const post = (action: string, body: object) =>
+    directJsonPost<unknown>(base.origin + '/api/weekly/agent/' + action, {
+      headers: { Authorization: 'Bearer ' + token },
+      body,
+      timeoutMs: action === 'ingest' ? 120_000 : 15_000,
+    });
+  const { task } = claim.parse(await post('claim', {}));
+  if (!task) return 'idle';
+  const { spec, collector, expiresAt, ...key } = task;
+  let deadline = Date.parse(expiresAt);
+  const cancelled = () => Date.now() >= deadline;
+  async function renew() {
+    if (cancelled()) return;
+    try {
+      deadline = Date.parse(renewal.parse(await post('heartbeat', key)).expiresAt);
+    } catch {
+      deadline = 0;
+    }
+  }
+  await renew();
+  if (cancelled()) return 'lease-lost';
+
+  let pending: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    if (!pending)
+      pending = renew().finally(() => {
+        pending = undefined;
+      });
+  }, heartbeatMs);
+  let body: z.infer<typeof snapshot> | undefined;
+  let failure = 'collector-error';
+  try {
+    const result = await collect({
+      platform: spec.platform,
+      site: spec.site,
+      url: spec.url,
+      targetCount: spec.expected,
+      maxPages: spec.maxPages,
+      runId: key.runId,
+      riskKeywords: collector.riskKeywords,
+      pacing: collector.pacing,
+      isCancelled: async () => cancelled(),
+    });
+    if (result.reason === 'target_reached' && !result.transientIpBlock) {
+      const parsed = snapshot.safeParse({
+        ...key,
+        platform: spec.platform,
+        site: spec.site,
+        pageUrl: spec.url,
+        source: result.source,
+        complete: true,
+        items: result.items,
+      });
+      if (!parsed.success) {
+        const path = parsed.error.issues[0]?.path.slice(0, 3).join('.');
+        failure = 'invalid-field: ' + path;
+      } else if (!matchesSpec(spec, parsed.data)) failure = 'invalid-count-position-or-shop';
+      else body = parsed.data;
+    } else failure = 'incomplete';
+  } catch {
+    // Never log raw collector exceptions or send them to the hub.
+  } finally {
+    clearInterval(timer);
+    await pending;
+  }
+  if (cancelled()) return 'lease-lost';
+  await renew();
+  if (cancelled()) return 'lease-lost';
+  if (!body) {
+    await post('fail', key);
+    return failure;
+  }
+  z.object({ ok: z.literal(true) }).parse(await post('ingest', body));
+  return 'published';
+}

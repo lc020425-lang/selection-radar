@@ -66,7 +66,7 @@ it('plans once and scopes identity independently of cookies and local worker hea
 it('routes agent independently and refuses an unplanned short list', async () => {
   const { task } = (await post('agent/claim', {}, 0)).json();
   expect(task.spec.url).toBe(url + '2');
-  const { spec, expiresAt, ...lease } = task;
+  const { spec, expiresAt, collector, ...lease } = task;
   const body = {
     ...lease,
     complete: true,

@@ -68,3 +68,46 @@ pnpm test        # 运行全部 86 项单元 + PostgreSQL 集成测试
 3. `ingest` 在上述四字段之外提交 platform、site、pageUrl（与 spec.url 完全一致）、source（api、ssr、fiber 或 dom）、complete 为 true 及 items。商品遵循 packages/contracts/src/observation.ts 的 Observation，限 list，位置必填，页码从 1 连续，商品 ID 和位置各自唯一，链接仅 HTTP(S) 或 null，ext 只允许可选布尔 international。指定店铺时 shop.id 须匹配。完整样例见 apps/server/test/weekly.test.ts。
 4. 一次提交整榜。默认严格等于 target_count。已确认的短榜在排程前设置 weekly_size（1 至 target_count）。服务端先在内存校验，再在一个数据库事务内写入商品、观察、排名、指标队列和回执。指标按原有后台任务异步刷新。不支持分片、空榜或自行缩短。采集失败时用 `fail` 仅提交四个租约字段，不发布。
 5. 成功返回 ok 为 true。响应丢失时当周原样重交终态请求可取得同一回执。400 检查字段，401/403 检查令牌和执行方，409 停止使用旧任务或冲突结果。不要把验证页或部分结果作为完整快照提交。
+
+### 独立 worker 的周任务模式
+
+构建 `pnpm --filter @radar/server run build`，然后用 `node --env-file=.env.worker apps/server/dist/worker.js` 启动。以下为占位配置，令牌只在本地注入。服务端应给对应身份配置 executor 为 agent，并给轨道分配该身份。
+
+```dotenv
+WEEKLY_AGENT_ENABLED=true
+WORKER_HUB_URL=https://hub.example.invalid
+WEEKLY_AGENT_TOKEN=<独立周任务令牌>
+```
+
+未设开关或设为 false 时沿用旧 worker。开启后每次启动只领取一单，空队列返回 idle 并退出，需要时由外部定时调用。只用 WEEKLY_AGENT_TOKEN，不能与 WORKER_TOKEN 相同。Hub 地址只填 HTTPS 源地址，本机隔离测试允许 HTTP localhost。agent 领取结果附带 collector 配置，沿用已有采集入口。领取后立即续租，采集期间每分钟续租一次，交付前再次确认。只使用最终结果，不发送增量。心跳失败即停止交付，终态响应丢失时先核对服务端记录，客户端不自动重试或切回旧协议。
+
+只有 target_reached、无 transientIpBlock 且完整校验通过才提交。引擎按整批收集，可能超过 expected。部分适配器输出额外字段，如 Amazon 的 ext.bsrRank、eBay 的 ext.listingType 和 Walmart 的 ext.fulfillmentText。当前协议会拒绝这些结果，不裁剪、不填补。invalid-field 会标出字段路径，invalid-count-position-or-shop 表示数量、位置或店铺不符。实际站点输出须另行核验。
+
+### 影刀 HTTP 动作示例（仅隔离测试）
+
+使用独立测试库，设置 WEEKLY_ENABLED=true。WEEKLY_WORKERS 中创建 id 为 demo-rpa、executor 为 yingdao 的测试身份并按上文配置随机令牌摘要。只为该身份分配一条合成轨道，等待一次周计划。不需要打开商品页面。
+
+```sql
+INSERT INTO tracks(platform,site,name,url,target_count,weekly_size,weekly_executor,weekly_worker)
+VALUES ('walmart','US','demo','https://example.invalid/list',10,1,'yingdao','demo-rpa');
+```
+
+1. 在影刀中创建 HTTP POST 动作。基址为 `https://hub.example.invalid/api/weekly/yingdao/`，替换为隔离服务地址。每次请求设置 `Content-Type: application/json` 和 `Authorization: Bearer <测试令牌>`。关闭请求头、请求体与响应日志。
+2. 向 `claim` 发送 `{}`，提取响应中的 task。若为空就结束。核对 spec.url 为上面的测试地址、expected 为 1。将 task.runId、task.trackId、task.weekStart、task.leaseId 按原类型组成字典，作为 `heartbeat` 请求体。每分钟续租，未收到成功返回就停止。
+3. 复制该字典，加入下面的 JSON 字段，向 `ingest` 提交合并后的单个对象。不要把 spec、expiresAt 或其他字段放入请求体。
+
+```json
+{
+  "platform":"walmart", "site":"US", "pageUrl":"https://example.invalid/list",
+  "source":"dom", "complete":true,
+  "items":[{
+    "externalId":"demo-1", "title":"Synthetic item", "url":null, "image":null,
+    "price":null, "listPrice":null, "sold":null, "recentSold":null,
+    "reviews":null, "rating":null, "stock":null, "sponsored":false,
+    "position":{"page":1,"index":0}, "depth":"list", "listedAt":null,
+    "shop":null, "categoryPath":null, "badges":[], "ext":{}
+  }]
+}
+```
+
+4. 验收时先试 complete 为 false，应返回 400。恢复 true 后应返回 `{"ok":true}`。原样重复发送一次，仍应成功，run_ranks 中该 run_id 只有一行。如果本次无法形成完整榜单，向 `fail` 仅传心跳字典并结束。

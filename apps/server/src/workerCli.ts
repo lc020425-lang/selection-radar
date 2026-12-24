@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import os from 'node:os';
+import { runWeeklyAgent } from './weeklyAgent';
 import type { CollectorConfig, Observation, ObservationSource, Platform } from '@radar/contracts';
 import type { StoredScraperConfig } from './scraper/config';
 import { directJsonPost } from './scraper/directHttp';
@@ -20,7 +21,13 @@ const TEMU_CDP_ENABLED = process.env.WORKER_TEMU_CDP_ENABLED === 'true';
 const TEMU_CDP_SCOPE = process.env.WORKER_TEMU_CDP_SCOPE === 'all_temu' ? 'all_temu' : 'shop_only';
 const TEMU_CDP_ENDPOINT = (process.env.WORKER_TEMU_CDP_ENDPOINT || 'http://127.0.0.1:9222').trim();
 
-if (!HUB_URL || !TOKEN) {
+const mode = process.env.WEEKLY_AGENT_ENABLED ?? 'false';
+if (mode !== 'true' && mode !== 'false') {
+  console.error('[weekly] WEEKLY_AGENT_ENABLED 仅接受 true 或 false');
+  process.exit(1);
+}
+const weeklyMode = mode === 'true';
+if (!weeklyMode && (!HUB_URL || !TOKEN)) {
   console.error('[worker] 缺少环境变量 WORKER_HUB_URL 或 WORKER_TOKEN，请先在 .env.worker 中填写云端地址与 srw_ 令牌');
   process.exit(1);
 }
@@ -261,4 +268,27 @@ async function main() {
   }
 }
 
-void main();
+if (weeklyMode) {
+  const weeklyToken = process.env.WEEKLY_AGENT_TOKEN ?? '';
+  if (!weeklyToken || weeklyToken === TOKEN) {
+    console.error('[weekly] 需要独立的 WEEKLY_AGENT_TOKEN');
+    process.exitCode = 1;
+  } else {
+    void runWeeklyAgent(HUB_URL, weeklyToken, (input) =>
+      runPatchrightScrape({
+        ...input,
+        config: { ...baseCfg, workerToken: '', manualIntervention: false },
+        proxyUrl: PROXY_URL,
+        profileKey: `standalone_${input.platform}_${input.site.toLowerCase()}`,
+      }),
+    ).then((status) => {
+      console.info('[weekly]', status);
+      if (status !== 'idle' && status !== 'published') process.exitCode = 1;
+    }).catch(() => {
+      console.error('[weekly] 传输或配置异常，请核对服务端任务状态');
+      process.exitCode = 1;
+    });
+  }
+} else {
+  void main();
+}
