@@ -887,7 +887,7 @@ export async function executeTrackRun(
       proxy_label: string | null;
     }>(
       `SELECT id, platform, site, name, url, target_count, max_pages, account_id, proxy_id, proxy_url, proxy_label
-       FROM tracks WHERE id = $1 AND archived_at IS NULL`,
+       FROM tracks WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL`,
       [opts.trackId],
     ),
   ]);
@@ -1611,7 +1611,7 @@ export async function enqueueBatchTrackRuns(
   if (curCfg.engine === 'remote_worker') {
     return enqueueRemoteBatchTracks(db, input);
   }
-  const conds: string[] = ['t.archived_at IS NULL', 't.enabled = TRUE'];
+  const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
   const params: unknown[] = [];
 
   if (input.trackIds && input.trackIds.length > 0) {
@@ -1802,7 +1802,7 @@ export async function scheduleDueScraperTracks(db: Db, timeZone: string): Promis
 
   const { rows } = await db.query<{ id: number }>(
     `SELECT t.id FROM tracks t
-     WHERE t.enabled AND t.archived_at IS NULL AND t.next_due_at <= now()
+     WHERE t.weekly_executor IS NULL AND t.enabled AND t.archived_at IS NULL AND t.next_due_at <= now()
        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.track_id = t.id AND r.status = 'leased')
      ORDER BY t.priority DESC, t.next_due_at ASC, t.id
      LIMIT $1`,

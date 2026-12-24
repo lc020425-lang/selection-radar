@@ -32,6 +32,8 @@ export interface Config {
   /** 单次采集任务租约最长容忍秒数（超时未回传结果自动回收）。 */
   leaseSec: number;
   disableJobs: boolean;
+  weeklyEnabled?: boolean;
+  weeklyWorkers?: string;
 }
 
 export function loadConfig(env: Partial<Config> = {}): Config {
@@ -48,6 +50,8 @@ export function loadConfig(env: Partial<Config> = {}): Config {
     publicDir: str('PUBLIC_DIR', path.resolve(here, '../../web/dist')),
     sessionDays: int('SESSION_DAYS', 30),
     leaseSec: int('LEASE_SEC', 600),
+    weeklyEnabled: str('WEEKLY_ENABLED') === 'true',
+    weeklyWorkers: str('WEEKLY_WORKERS', '[]'),
     disableJobs: str('DISABLE_JOBS') === 'true',
     ...env,
   };

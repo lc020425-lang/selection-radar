@@ -40,7 +40,7 @@ async function releaseTrack(tx: Queryable, trackId: number, status: string): Pro
 /**
  * 按「页码 → 页内位置」给本次运行的商品排名（同一商品取最靠前的位置），并算出剔除广告后的自然排名。
  */
-async function computeRunRanks(tx: Tx, runId: string, timeZone: string): Promise<number> {
+export async function computeRunRanks(tx: Tx, runId: string, timeZone: string): Promise<number> {
   const { rowCount } = await tx.query(
     `WITH firsts AS (
        SELECT DISTINCT ON (o.product_id) o.product_id, o.page, o.idx, o.sponsored
@@ -176,7 +176,7 @@ export async function completeScrapeRun(
       url: string;
       target_count: number;
       proxy_label: string | null;
-    }>('SELECT id, platform, site, url, target_count, proxy_label FROM tracks WHERE id = $1', [input.trackId]);
+    }>('SELECT id, platform, site, url, target_count, proxy_label FROM tracks WHERE id = $1 AND weekly_executor IS NULL', [input.trackId]);
     const track = tr.rows[0];
     if (!track) throw notFound('指定的 trackId 不存在');
     platform = platform ?? track.platform;

@@ -1,3 +1,4 @@
+import { planWeek } from './weekly';
 import type { Config } from './config';
 import type { Db } from './db';
 import { reconcileProxies, scheduleDueScraperTracks } from './scraper/service';
@@ -18,6 +19,14 @@ interface Job {
 export function startJobs(db: Db, config: Config): () => void {
   let lastNightly = '';
   const jobs: Job[] = [
+    {
+      name: 'weekly',
+      everyMs: 60_000,
+      lockId: 7301108,
+      run: async () => {
+        if (config.weeklyEnabled) await planWeek(db, config.timeZone);
+      },
+    },
     {
       name: 'reap-runs',
       everyMs: 25_000,

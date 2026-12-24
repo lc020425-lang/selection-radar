@@ -100,6 +100,8 @@ import { getSettings, loadRates, logEvent, saveSettings } from './services/setti
 import { listShops } from './services/shops';
 import { createUser, deleteUser, listUsers, updateUser } from './services/users';
 
+import { registerWeekly } from './weekly';
+
 export const VERSION = '3.0.0';
 
 const idParam = z.object({ id: z.coerce.number().int().positive() });
@@ -138,6 +140,7 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
   const requireWorker = makeWorkerGuard(db, config);
 
   // ------------------------------------------------------------ 内置反指纹采集引擎 & 远程专用采集机 Hub & 独立代理池模块
+  registerWeekly(app, db, config);
   await registerScraperModule(app, { db, config, requireAdmin, requireWorker });
 
   // ------------------------------------------------------------ 选品工作台标准 MCP 服务总线（Streamable HTTP + Codex 接入）

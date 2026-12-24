@@ -216,12 +216,16 @@ async function upsertProduct(
 }
 
 export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
+  return withTx(db, (tx) => ingestInTransaction(tx, batch, ctx));
+}
+
+export async function ingestInTransaction(tx: Tx, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
   const now = ctx.now ?? new Date();
   const captured = new Date(batch.capturedAt);
   const observedAt = Math.abs(captured.getTime() - now.getTime()) <= MAX_CLOCK_SKEW_MS ? captured : now;
   const items = dedupe(batch.items);
 
-  return withTx(db, async (tx) => {
+  {
     let run: ActiveRun | null = null;
     if (batch.runId) {
       run = await loadActiveRun(tx, batch.runId, ctx.nodeId);
@@ -314,5 +318,5 @@ export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestCo
       targetReached: run != null && runAccepted != null && runAccepted >= run.target_count,
       runActive: batch.runId ? run != null : true,
     };
-  });
+  }
 }

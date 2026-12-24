@@ -126,7 +126,7 @@ export function getHubRemoteBatchStatus(): BatchQueueStatus {
 
 export async function enqueueSingleTrackForRemoteWorker(db: Db, trackId: number): Promise<void> {
   const { rows } = await db.query<{ id: number; platform: Platform; name: string }>(
-    `SELECT id, platform, name FROM tracks WHERE id = $1 AND archived_at IS NULL`,
+    `SELECT id, platform, name FROM tracks WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL`,
     [trackId],
   );
   const t = rows[0];
@@ -141,7 +141,7 @@ export async function enqueueRemoteBatchTracks(
   db: Db,
   input: BatchRunRequest,
 ): Promise<{ enqueued: number; status: BatchQueueStatus }> {
-  const conds: string[] = ['t.archived_at IS NULL', 't.enabled = TRUE'];
+  const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
   const params: unknown[] = [];
 
   if (input.trackIds && input.trackIds.length > 0) {
@@ -271,7 +271,7 @@ export async function leaseNextTaskForWorker(
     const dueRes = await db.query<{ id: number }>(
       `SELECT t.id
        FROM tracks t
-       WHERE t.enabled = TRUE
+       WHERE t.weekly_executor IS NULL AND t.enabled = TRUE
          AND t.archived_at IS NULL
          AND t.next_due_at <= now()
          AND NOT (t.platform = ANY($1::text[]))
@@ -299,7 +299,7 @@ export async function leaseNextTaskForWorker(
     }>(
       `SELECT id, platform, site, name, url, target_count, max_pages
        FROM tracks
-       WHERE id = $1 AND archived_at IS NULL
+       WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL
        FOR UPDATE SKIP LOCKED`,
       [chosenId],
     );
