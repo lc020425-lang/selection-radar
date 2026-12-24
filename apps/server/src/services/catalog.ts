@@ -1,4 +1,4 @@
-import { isTargetPaused, policy } from '../config';
+import { allowedSql, isTargetPaused, pausedKeys, policy } from '../config';
 import { ensureRunnable } from '../collectionPolicy';
 import type {
   ImportPresetsRequest,
@@ -182,7 +182,10 @@ const TRACK_SELECT = `
     pa.label AS account_name,
     (SELECT count(DISTINCT rr.product_id)::int FROM run_ranks rr
       WHERE rr.track_id = t.id AND rr.run_id = (
-        SELECT id FROM runs WHERE track_id = t.id AND accepted_count > 0 ORDER BY leased_at DESC LIMIT 1)) AS product_count,
+        SELECT id FROM runs WHERE track_id=t.id AND accepted_count>0
+          AND (${allowedSql('t', '$1')} OR status='succeeded')
+        ORDER BY CASE WHEN NOT (${allowedSql('t', '$1')}) THEN finished_at END DESC NULLS LAST,
+                 leased_at DESC, id DESC LIMIT 1)) AS product_count,
     (SELECT to_jsonb(x) FROM (
       SELECT r.*, t.name AS track_name FROM runs r
       WHERE r.track_id = t.id ORDER BY r.leased_at DESC LIMIT 1) x) AS last_run
@@ -191,12 +194,12 @@ const TRACK_SELECT = `
   LEFT JOIN platform_accounts pa ON pa.id = t.account_id`;
 
 export async function listTracks(db: Queryable): Promise<Track[]> {
-  const { rows } = await db.query(`${TRACK_SELECT} WHERE t.archived_at IS NULL ORDER BY t.platform, t.priority DESC, t.name`);
+  const { rows } = await db.query(`${TRACK_SELECT} WHERE t.archived_at IS NULL ORDER BY t.platform, t.priority DESC, t.name`, [pausedKeys(policy(db))]);
   return rows.map(mapTrack);
 }
 
 export async function getTrack(db: Queryable, id: number): Promise<Track | null> {
-  const { rows } = await db.query(`${TRACK_SELECT} WHERE t.id = $1 AND t.archived_at IS NULL`, [id]);
+  const { rows } = await db.query(`${TRACK_SELECT} WHERE t.id = $2 AND t.archived_at IS NULL`, [pausedKeys(policy(db)), id]);
   return rows[0] ? mapTrack(rows[0]) : null;
 }
 

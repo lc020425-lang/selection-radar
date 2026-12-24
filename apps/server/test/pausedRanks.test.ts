@@ -76,3 +76,18 @@ it('retains the last successful appearance despite a partial report many weeks l
   await recomputeProduct(env.db, p.id, DEFAULT_SETTINGS, 'UTC');
   expect(await product('item-9')).toMatchObject({ inTop: true, rank: { best: 10 } });
 });
+
+it('uses successful entries in the paused product chart and track count while retaining raw evidence', async () => {
+  const p = await product('item-9');
+  await publish(['item-9', 'partial-only']);
+  env.config.pausedTargets = ['walmart:us'];
+  await drain();
+  const headers = { cookie: env.cookie };
+  const detail = (await env.app.inject({ url: '/api/products/' + p.id, headers })).json();
+  expect(detail.ranks).toMatchObject([{ rank: 10, naturalRank: 9 }]);
+  expect(detail.observations).toHaveLength(2);
+  const tr = (await env.app.inject({ url: '/api/tracks/' + track, headers })).json();
+  expect(tr.productCount).toBe(10);
+  expect(tr.lastRun.status).toBe('partial');
+  expect((await env.db.query('SELECT FROM run_ranks')).rowCount).toBe(12);
+});

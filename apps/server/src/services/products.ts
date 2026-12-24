@@ -22,6 +22,7 @@ import {
 } from '@radar/domain';
 import type { z } from 'zod';
 import type { Db, Queryable } from '../db';
+import { isTargetPaused, policy } from '../config';
 import { forbidden } from '../http';
 import { buildSortedCategoryCounts, loadCustomCategories, setProductsCategory } from './categories';
 import { excludedShopProductSql } from './shopIsolation';
@@ -309,14 +310,25 @@ export async function getProductDetail(
   );
   const r = rows[0];
   if (!r) return null;
+  const paused = isTargetPaused(policy(db), r.platform, r.site);
   const [noteRes, dailyRes, rankRes, obsRes] = await Promise.all([
     db.query('SELECT * FROM product_notes WHERE user_id = $1 AND product_id = $2', [userId, id]),
     db.query(
       `SELECT day, sold_total, daily_sold, daily_precision, interpolated, reviews, daily_reviews, rating, price_usd
-       FROM product_daily WHERE product_id = $1 AND day >= current_date - 90 ORDER BY day`,
-      [id],
+       FROM product_daily WHERE product_id = $1 AND day >=
+         (CASE WHEN $2::boolean THEN (SELECT max(day) FROM product_daily WHERE product_id=$1)
+               ELSE current_date END) - 90 ORDER BY day`,
+      [id, paused],
     ),
     db.query(
+      paused ? `WITH successful AS (
+         SELECT DISTINCT ON (rr.rank_date,rr.track_id)
+                rr.rank_date AS day,rr.track_id,t.name AS track_name,rr.rank,rr.natural_rank
+         FROM run_ranks rr JOIN tracks t ON t.id=rr.track_id JOIN runs sr ON sr.id=rr.run_id
+         WHERE rr.product_id=$1 AND sr.status='succeeded'
+         ORDER BY rr.rank_date,rr.track_id,sr.finished_at DESC NULLS LAST,sr.leased_at DESC,sr.id DESC
+       )
+       SELECT * FROM successful WHERE day >= (SELECT max(day)-90 FROM successful) ORDER BY day,track_id` :
       `SELECT rr.rank_date AS day, rr.track_id, t.name AS track_name, min(rr.rank) AS rank, min(rr.natural_rank) AS natural_rank
        FROM run_ranks rr JOIN tracks t ON t.id = rr.track_id
        WHERE rr.product_id = $1 AND rr.rank_date >= current_date - 90
