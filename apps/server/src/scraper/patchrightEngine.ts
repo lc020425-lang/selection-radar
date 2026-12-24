@@ -446,6 +446,32 @@ export async function verifyPatchrightEngine(
   }
 }
 
+/** A visible, unresolved continuation is not evidence of a natural end. */
+async function advanceList(page: Page, allowClick: boolean, checkPager: boolean) {
+  return page.evaluate(({ allowClick, checkPager }) => {
+    const usable = (el: Element) =>
+      !el.matches(':disabled,[aria-disabled="true"],.s-pagination-disabled') &&
+      !el.closest('.a-disabled,.andes-pagination__button--disabled') &&
+      el.getClientRects().length > 0;
+    const more = [...document.querySelectorAll<HTMLElement>('button, a')].find((el) =>
+      usable(el) && /^\s*(see more|show more|load more|view more|ver más|cargar más)\s*$/i.test(el.textContent ?? ''));
+    if (more) {
+      if (!allowClick) return 'unconfirmed';
+      more.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      more.click();
+      return 'clicked';
+    }
+    if (checkPager) {
+      const possibleNext = document.querySelectorAll(
+        'a.pagination__next, a[type="next"], .s-pagination-next, ul.a-pagination li.a-last a,' +
+        ' .andes-pagination [data-andes-pagination-control="next"], [rel="next"], button[aria-label="Next"]',
+      );
+      if ([...possibleNext].some(usable)) return 'unconfirmed';
+    }
+    return 'end';
+  }, { allowClick, checkPager }).catch(() => 'unconfirmed');
+}
+
 /**
  * 使用内置 Patchright 反指纹内核执行完整多页滚动提取：
  * - 零脚本注入（完全不篡改目标页 window.fetch / XHR，对 Akamai / PerimeterX 完全隐身）
@@ -497,7 +523,8 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
   const networkQueue: Array<{ source: ObservationSource; items: Observation[] }> = [];
   let primarySource: ObservationSource = 'dom';
   let pageNum = 1;
-  let finishReason: FinishReason = 'list_exhausted';
+  let finishReason: FinishReason = input.weekly ? 'error' : 'list_exhausted';
+  const visited = new Set<string>();
   let finishMessage: string | null = null;
 
   try {
@@ -600,6 +627,7 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
     });
 
     for (pageNum = 1; pageNum <= maxPages; pageNum++) {
+      if (input.weekly) visited.add(currentUrl);
       if (checkWindowClosed()) {
         finishReason = 'aborted';
         finishMessage = '浏览器窗口已被手动关闭';
@@ -635,11 +663,15 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
           break;
         }
         try {
-          await page.goto(currentUrl, {
+          const response = await page.goto(currentUrl, {
             waitUntil: 'commit',
             timeout: 25_000,
             ...(pageNum === 1 && warmupReferer ? { referer: warmupReferer } : {}),
           });
+          if (input.weekly && (!response || response.status() >= 400)) {
+            if (!stopStatus) finishMessage = '榜单页面未成功加载';
+            break;
+          }
           await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => undefined);
           await sleep(1600);
           if (checkWindowClosed()) {
@@ -670,7 +702,7 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
       if (!navOk) {
         finishReason = 'error';
         finishMessage = `页面加载失败（请检查代理网络是否畅通）：${navErr.slice(0, 180)}`;
-        transientIpBlock = collected.size === 0;
+        transientIpBlock = !input.weekly && collected.size === 0;
         break;
       }
 
@@ -693,6 +725,7 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
       let targetRedirectRetried = false;
       let scrolls = 0;
       let loadMoreClicks = 0;
+      let sizeBeforeClick = -1;
       let nextUrl: string | null = null;
       let abortedOrDone = false;
 
@@ -1186,30 +1219,24 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
             const doc = document.scrollingElement || document.documentElement;
             return window.scrollY + window.innerHeight >= doc.scrollHeight - 300;
           })
-          .catch(() => true);
+          .catch(() => !input.weekly);
 
         idleScrolls = freshCount === 0 && atBottom ? idleScrolls + 1 : freshCount > 0 ? 0 : idleScrolls;
 
         if (idleScrolls >= Math.min(3, idleLimit)) {
-          if (loadMoreClicks < 6) {
-            const clicked = await page
-              .evaluate(() => {
-                const btns = [...document.querySelectorAll('button, a')];
-                const more = btns.find((b) => /^\s*(see more|show more|load more|view more|ver más|cargar más)\s*$/i.test(b.textContent || ''));
-                if (!more) return false;
-                more.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                (more as HTMLElement).click();
-                return true;
-              })
-              .catch(() => false);
-            if (clicked) {
-              loadMoreClicks++;
-              idleScrolls = 0;
-              await sleep(rand(1400, 2400));
-              continue;
-            }
+          if (input.weekly && sizeBeforeClick === collected.size) {
+            finishMessage = '加载更多后没有新增商品，无法确认榜单结束';
+            break;
           }
-          reachedEnd = true;
+          const more = await advanceList(page, loadMoreClicks < 6, !!input.weekly && !nextUrl);
+          if (more === 'clicked') {
+            sizeBeforeClick = collected.size;
+            loadMoreClicks++;
+            idleScrolls = 0;
+            await sleep(rand(1400, 2400));
+            continue;
+          }
+          reachedEnd = more === 'end';
           break;
         }
 
@@ -1223,9 +1250,23 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
       }
 
       if (abortedOrDone || stopStatus) break;
-      if (input.weekly && !reachedEnd) {
-        finishReason = 'error';
-        break;
+      if (input.weekly) {
+        // An explicit next link must be resolved. No speculative URLs or short
+        // publication after a duplicate/empty page, a loop or a traversal limit.
+        if (!reachedEnd || observedOnPage === 0) {
+          finishMessage ??= '分页没有进展，无法确认榜单结束';
+          break;
+        }
+        if (!nextUrl) {
+          finishReason = 'list_exhausted';
+          break;
+        }
+        if (pageNum >= maxPages || visited.has(nextUrl)) {
+          finishMessage = '分页已达上限或发生循环，仍有下一页';
+          break;
+        }
+        currentUrl = nextUrl;
+        continue;
       }
       if (pageNum >= maxPages || observedOnPage === 0) {
         if (pageNum >= maxPages && nextUrl) finishMessage = '已到任务设置的最大页数';
