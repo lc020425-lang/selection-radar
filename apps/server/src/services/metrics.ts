@@ -1,6 +1,7 @@
 import type { SellerType, Settings } from '@radar/contracts';
 import {
   addDays,
+  diffDays,
   buildDailySeries,
   computeRankDelta,
   computeScore,
@@ -10,6 +11,7 @@ import {
   trustedAgeDays,
   type DayAggregate,
 } from '@radar/domain';
+import { policy, isTargetPaused } from '../config';
 import type { Db, Queryable } from '../db';
 
 const HISTORY_DAYS = 75;
@@ -62,6 +64,8 @@ async function loadDayAggregates(db: Queryable, productId: number, since: string
 }
 
 interface RankRow {
+  weekly_executor: string | null;
+  interval_hours: number;
   track_id: number;
   rank: number;
   natural_rank: number | null;
@@ -73,7 +77,7 @@ interface RankRow {
 /** 每个任务里最近一次的排名；选最近 3 天内名次最好的那个任务作为代表。 */
 async function pickRank(db: Queryable, productId: number, todayDay: string): Promise<RankRow | null> {
   const { rows } = await db.query<RankRow>(
-    `SELECT DISTINCT ON (rr.track_id) rr.track_id, rr.rank, rr.natural_rank, rr.rank_date, t.target_count, t.review_to_sale_ratio
+    `SELECT DISTINCT ON (rr.track_id) rr.track_id, rr.rank, rr.natural_rank, rr.rank_date, t.weekly_executor, t.interval_hours, t.target_count, t.review_to_sale_ratio
      FROM run_ranks rr JOIN tracks t ON t.id = rr.track_id
      WHERE rr.product_id = $1 AND rr.rank_date >= $2::date
      ORDER BY rr.track_id, rr.rank_date DESC, rr.rank ASC`,
@@ -85,42 +89,101 @@ async function pickRank(db: Queryable, productId: number, todayDay: string): Pro
   return recent.sort((a, b) => a.rank - b.rank)[0]!;
 }
 
-export async function recomputeProduct(db: Db, productId: number, settings: Settings, timeZone: string): Promise<void> {
+export async function recomputeProduct(
+  db: Db,
+  productId: number,
+  settings: Settings,
+  timeZone: string,
+): Promise<void> {
   const { rows: prodRows } = await db.query<{
-    listed_at: Date | null; first_seen_at: Date; platform: string; site: string; reviews: number | null;
-    rating: number | null; seller_type: SellerType | null; badges: string[];
+    last_day: string;
+    best_rank: number | null;
+    last_seen_at: Date;
+    metrics_at: Date | null;
+    listed_at: Date | null;
+    first_seen_at: Date;
+    platform: string;
+    site: string;
+    reviews: number | null;
+    rating: number | null;
+    seller_type: SellerType | null;
+    badges: string[];
     recent_sold: { value?: number; precision?: string; days?: number } | null;
-  }>('SELECT listed_at, first_seen_at, platform, site, reviews, rating, seller_type, badges, recent_sold FROM products WHERE id = $1', [productId]);
+  }>(
+    'SELECT (last_seen_at AT TIME ZONE $2)::date AS last_day, last_seen_at, metrics_at,best_rank, listed_at, first_seen_at, platform, site, reviews, rating, seller_type, badges, recent_sold FROM products WHERE id = $1',
+    [productId, timeZone],
+  );
   const p = prodRows[0];
   if (!p) return;
 
-  const todayDay = await today(db, timeZone);
+  const paused = isTargetPaused(policy(db), p.platform, p.site);
+  if (paused && p.best_rank != null && p.metrics_at && p.metrics_at >= p.last_seen_at) return;
+  const todayDay = paused ? p.last_day : await today(db, timeZone);
   const since = addDays(todayDay, -HISTORY_DAYS);
   const days = await loadDayAggregates(db, productId, since);
   const series = buildDailySeries(days, { maxGapDays: MAX_GAP_DAYS });
-  const windows = computeWindowMetrics(series);
 
-  const rank = await pickRank(db, productId, todayDay);
+  const anchorDay = days.at(-1)?.day ?? p.last_day ?? todayDay;
+  const rank = await pickRank(db, productId, anchorDay);
+  let intervalDays: number | null = null;
+  const weekly = rank && (rank.weekly_executor != null || rank.interval_hours >= 120);
+  if (weekly) {
+    for (let i = 0; i < series.length; i++) {
+      const entry = series[i]!;
+      if (entry.dailySold != null && (entry.interpolated || series[i - 1]?.interpolated))
+        entry.dailyPrecision = 'approx';
+    }
+  }
+  const windows = computeWindowMetrics(series);
   let delta: { delta7d: number | null; newEntry: boolean } = { delta7d: null, newEntry: false };
   if (rank) {
     const weekAgo = await db.query<{ rank: number; rank_date: string }>(
       `SELECT rank, rank_date FROM run_ranks
        WHERE product_id = $1 AND track_id = $2 AND rank_date BETWEEN $3::date AND $4::date
        ORDER BY abs(rank_date - $5::date), rank LIMIT 1`,
-      [productId, rank.track_id, addDays(rank.rank_date, -8), addDays(rank.rank_date, -6), addDays(rank.rank_date, -7)],
+      [
+        productId,
+        rank.track_id,
+        addDays(rank.rank_date, -8),
+        addDays(rank.rank_date, -6),
+        addDays(rank.rank_date, -7),
+      ],
     );
-    const complete = await db.query<{ ok: boolean }>(
-      `SELECT EXISTS (
-         SELECT 1 FROM runs WHERE track_id = $1 AND status = 'succeeded'
-           AND (leased_at AT TIME ZONE $4)::date BETWEEN $2::date AND $3::date
-       ) AS ok`,
-      [rank.track_id, addDays(rank.rank_date, -8), addDays(rank.rank_date, -6), timeZone],
+    const complete = await db.query<{ day: string; rank: number | null }>(
+      `SELECT (r.leased_at AT TIME ZONE $4)::date AS day, rr.rank
+       FROM runs r LEFT JOIN run_ranks rr ON rr.run_id=r.id AND rr.product_id=$5
+       WHERE r.track_id = $1 AND r.status = 'succeeded'
+         AND (r.leased_at AT TIME ZONE $4)::date BETWEEN $2::date AND $3::date
+       ORDER BY abs((r.leased_at AT TIME ZONE $4)::date-($2::date+1)),r.finished_at DESC LIMIT 1`,
+      [rank.track_id, addDays(rank.rank_date, -8), addDays(rank.rank_date, -6), timeZone, productId],
     );
-    const w = weekAgo.rows[0];
+    let w = weekAgo.rows[0];
+    const nearby = complete.rows[0];
+    let previousComplete = !!nearby;
+    if (nearby) {
+      intervalDays = diffDays(rank.rank_date, nearby.day);
+      if (weekly) w = nearby.rank != null ? { rank: nearby.rank, rank_date: nearby.day } : undefined;
+    }
+    if (!previousComplete && weekly) {
+      const prior = await db.query<{ rank: number | null; rank_date: string }>(
+        `
+        SELECT rr.rank,(r.leased_at AT TIME ZONE $3)::date AS rank_date
+        FROM runs r LEFT JOIN run_ranks rr ON rr.run_id=r.id AND rr.product_id=$1
+        WHERE r.track_id=$2 AND r.status='succeeded'
+        AND (r.leased_at AT TIME ZONE $3)::date BETWEEN $4::date-14 AND $4::date-3
+        ORDER BY abs((r.leased_at AT TIME ZONE $3)::date-($4::date-7)),r.finished_at DESC LIMIT 1`,
+        [productId, rank.track_id, timeZone, rank.rank_date],
+      );
+      const prev = prior.rows[0];
+      previousComplete = !!prev;
+      w = prev?.rank != null ? { rank: prev.rank, rank_date: prev.rank_date } : undefined;
+      if (prev) intervalDays = diffDays(rank.rank_date, prev.rank_date);
+    }
+    if (w) intervalDays = diffDays(rank.rank_date, w.rank_date);
     delta = computeRankDelta({
       latest: { day: rank.rank_date, rank: rank.rank },
       weekAgo: w ? { day: w.rank_date, rank: w.rank } : null,
-      trackCompleteWeekAgo: complete.rows[0]?.ok ?? false,
+      trackCompleteWeekAgo: previousComplete,
       targetCount: rank.target_count,
     });
   }
@@ -142,7 +205,7 @@ export async function recomputeProduct(db: Db, productId: number, settings: Sett
   const inTop = inTopRes.rows[0]?.in_top ?? false;
   const trackingSince = inTopRes.rows[0]?.tracking_since ?? null;
 
-  const now = new Date();
+  const now = paused ? p.last_seen_at : new Date();
   const newness = { listedAt: p.listed_at, firstSeenAt: p.first_seen_at, trackingSince, now };
   const isNew = isNewProduct({ ...newness, windowDays: settings.newProductDays });
   const ratio = rank?.review_to_sale_ratio ?? DEFAULT_RATIO;
@@ -150,12 +213,25 @@ export async function recomputeProduct(db: Db, productId: number, settings: Sett
   const recentSoldFallback =
     !windowSales && p.recent_sold && typeof p.recent_sold.value === 'number' && p.recent_sold.value > 0
       ? {
-          value: Math.max(1, Math.round((p.recent_sold.value * 7) / Math.max(1, Number(p.recent_sold.days) || 30))),
+          value: Math.max(
+            1,
+            Math.round((p.recent_sold.value * 7) / Math.max(1, Number(p.recent_sold.days) || 30)),
+          ),
           basis: 'sales' as const,
-          precision: (p.recent_sold.precision === 'exact' ? 'exact' : 'approx') as 'exact' | 'approx',
+          precision: (p.recent_sold.days === 7 && p.recent_sold.precision === 'exact' ? 'exact' : 'approx') as
+            'exact' | 'approx',
         }
       : null;
   const sales = windowSales ?? recentSoldFallback;
+  if (
+    weekly &&
+    sales?.basis === 'sales' &&
+    (days.some((d, i) => i > 0 && d.day > addDays(anchorDay, -7) && diffDays(d.day, days[i - 1]!.day) > 1) ||
+      !days.some((d) => d.day === addDays(anchorDay, -7)))
+  ) {
+    sales.precision = 'approx';
+    windows.soldPrecision = windows.sold7d == null ? null : 'approx';
+  }
   const score = computeScore({
     ageDays: trustedAgeDays(newness),
     sales7d: sales?.value ?? null,
@@ -197,7 +273,7 @@ export async function recomputeProduct(db: Db, productId: number, settings: Sett
        sold_1d = $2, sold_7d = $3, sold_7d_prev = $4, sold_30d = $5, sold_precision_7d = $6, sales_growth_7d = $7,
        reviews_7d = $8, reviews_30d = $9, sales_7d = $10, sales_7d_basis = $11, sales_7d_precision = $12,
        best_rank = $13, best_natural_rank = $14, rank_track_id = $15, rank_delta_7d = $16, rank_new_entry = $17,
-       in_top = $18, is_new = $19, score = $20, metrics_at = now()
+       in_top = $18, is_new = $19, score = $20, rank_interval_days=$21, metrics_at = now()
      WHERE id = $1`,
     [
       productId,
@@ -220,12 +296,18 @@ export async function recomputeProduct(db: Db, productId: number, settings: Sett
       inTop,
       isNew,
       score.total,
+      intervalDays,
     ],
   );
 }
 
 /** 从队列取一批商品重算。返回处理数量。 */
-export async function processMetricQueue(db: Db, settings: Settings, timeZone: string, limit = 100): Promise<number> {
+export async function processMetricQueue(
+  db: Db,
+  settings: Settings,
+  timeZone: string,
+  limit = 100,
+): Promise<number> {
   const { rows } = await db.query<{ product_id: number }>(
     `DELETE FROM metric_queue WHERE product_id IN (
        SELECT product_id FROM metric_queue ORDER BY queued_at LIMIT $1 FOR UPDATE SKIP LOCKED

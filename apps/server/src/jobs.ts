@@ -24,7 +24,7 @@ export function startJobs(db: Db, config: Config): () => void {
       everyMs: 60_000,
       lockId: 7301109,
       run: async () => {
-        if (config.weeklyEnabled) await planWeek(db, config.timeZone);
+        if (config.weeklyEnabled) await planWeek(db, config.timeZone, config.pausedTargets);
       },
     },
     {
@@ -125,7 +125,10 @@ export function startJobs(db: Db, config: Config): () => void {
     }
     schedule(job, again ? 50 : job.everyMs);
   };
-  for (const job of jobs) schedule(job, 1_000);
+  for (const job of jobs) {
+    if (config.disableLocalScraper && ['scraper-scheduler', 'proxy-subscription-refresh'].includes(job.name)) continue;
+    schedule(job, 1_000);
+  }
   return () => {
     stopped = true;
     for (const t of timers) clearTimeout(t);

@@ -20,6 +20,7 @@ services:
   radar:
     build:
       context: .
+      target: ${RADAR_BUILD_TARGET:-full}
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
     image: selection-radar:3
@@ -35,6 +36,10 @@ services:
       TIMEZONE: ${TIMEZONE:-Asia/Shanghai}
       TRANSLATOR_URL: ${TRANSLATOR_URL:-}
       TRUST_PROXY: ${TRUST_PROXY:-false}
+      WEEKLY_ENABLED: ${WEEKLY_ENABLED:-false}
+      WEEKLY_WORKERS: ${WEEKLY_WORKERS:-[]}
+      PAUSED_TARGETS: ${PAUSED_TARGETS:-}
+      DISABLE_LOCAL_SCRAPER: ${DISABLE_LOCAL_SCRAPER:-false}
       COOKIE_SECURE: ${COOKIE_SECURE:-auto}
     volumes:
       - profiles:/app/data/profiles

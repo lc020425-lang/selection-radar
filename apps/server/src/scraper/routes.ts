@@ -206,6 +206,9 @@ export async function registerScraperModule(
 
   await app.register(async (r) => {
     r.addHook('preHandler', requireAdmin);
+    r.addHook('preHandler',async req=>{
+      if(config.disableLocalScraper && ['/api/scraper/test','/api/scraper/test-cdp','/api/accounts/:id/login-session'].includes(req.routeOptions.url??''))throw forbidden('本机采集已禁用')
+    });
 
     // 采集引擎配置与测试
     r.get('/api/scraper/config', async () => toPublicScraperConfig(await loadScraperConfig(db)));

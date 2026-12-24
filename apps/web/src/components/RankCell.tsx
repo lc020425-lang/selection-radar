@@ -4,19 +4,27 @@ import { Tooltip } from 'antd';
 import { DASH, fmtInt } from '../lib/format';
 
 /** 排名变化：正数 = 名次上升。 */
-export function RankDelta({ delta, newEntry }: { delta: number | null; newEntry?: boolean }) {
-  if (newEntry) return <span className="rank-new">新上榜</span>;
+export function RankDelta({
+  delta,
+  newEntry,
+  days,
+}: {
+  days?: number | null;
+  delta: number | null;
+  newEntry?: boolean;
+}) {
+  if (newEntry) return <span className="rank-new">{days ? `较${days}天前` : ''}新上榜</span>;
   if (delta == null) return null;
   if (delta === 0) return <span className="rank-flat">持平</span>;
   return delta > 0 ? (
-    <Tooltip title={`近 7 天上升 ${fmtInt(delta)} 名`}>
+    <Tooltip title={`相隔 ${days ?? 7} 天上升 ${fmtInt(delta)} 名`}>
       <span className="rank-up">
         <ArrowUpOutlined />
         {fmtInt(delta)}
       </span>
     </Tooltip>
   ) : (
-    <Tooltip title={`近 7 天下降 ${fmtInt(-delta)} 名`}>
+    <Tooltip title={`相隔 ${days ?? 7} 天下降 ${fmtInt(-delta)} 名`}>
       <span className="rank-down">
         <ArrowDownOutlined />
         {fmtInt(-delta)}
@@ -39,15 +47,13 @@ export function RankCell({ rank, showTrack = true }: { rank: ProductRow['rank'];
     <div className="rank-cell">
       <div className="rank-line">
         {hasAds ? (
-          <Tooltip
-            title={`#${rank.best} 是在列表里的位置（含广告位）；剔除广告后的自然排名是 #${rank.natural}`}
-          >
+          <Tooltip title={`#${rank.best} 是在列表里的位置（含广告位）；剔除广告后的自然排名是 #${rank.natural}`}>
             {main}
           </Tooltip>
         ) : (
           main
         )}
-        <RankDelta delta={rank.delta7d} newEntry={rank.newEntry} />
+        <RankDelta delta={rank.delta7d} newEntry={rank.newEntry} days={rank.intervalDays} />
       </div>
       {showTrack && rank.trackName ? (
         <Tooltip title={rank.trackName}>

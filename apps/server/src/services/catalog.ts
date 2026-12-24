@@ -1,3 +1,5 @@
+import { isTargetPaused, policy } from '../config';
+import { ensureRunnable } from '../collectionPolicy';
 import type {
   ImportPresetsRequest,
   ImportPresetsResponse,
@@ -368,6 +370,7 @@ export async function archiveTrack(db: Db, id: number): Promise<boolean> {
 }
 
 export async function runTrackNow(db: Db, id: number): Promise<boolean> {
+  await ensureRunnable(db,id);
   const { rowCount } = await db.query(
     `UPDATE tracks SET next_due_at = now(), fail_streak = 0, last_triggered_at = NULL, updated_at = now() WHERE id = $1 AND archived_at IS NULL`,
     [id],
@@ -399,7 +402,7 @@ export async function importPresetTracks(db: Db, input: ImportPresetsRequest): P
         p.maxPages,
         p.intervalHours,
         p.priority,
-        input.enabled ?? true,
+        isTargetPaused(policy(db), p.platform, p.site) ? false : input.enabled ?? true,
         p.reviewToSaleRatio,
       ],
     );

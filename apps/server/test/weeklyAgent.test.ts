@@ -92,7 +92,7 @@ it('weekly agent retains previous ranks on partial results, unknown fields and e
     const status = await runWeeklyAgent(hub, token, async () => {
       const r = complete();
       if (index === 0) r.items.pop();
-      if (index === 1) r.items[0]!.ext = { bsrRank: 1 };
+      if (index === 1) r.items[0]!.ext = { unknownProbeField: 1 };
       if (index === 2) throw Error('synthetic');
       if (index === 3) r.reason = 'blocked';
       return r;

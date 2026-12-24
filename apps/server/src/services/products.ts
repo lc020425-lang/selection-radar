@@ -44,7 +44,7 @@ const SELECT_ROW = `
   p.url, p.image, p.currency, p.price, p.price_usd, p.list_price, p.sold_total, p.sold_precision, p.sold_capped,
   p.sales_7d, p.sales_7d_basis, p.sales_7d_precision, p.sales_growth_7d, p.reviews, p.reviews_7d, p.rating,
   p.best_rank, p.best_natural_rank, p.rank_track_id, t.name AS rank_track_name, t.category_group AS rank_track_category_group,
-  p.rank_delta_7d, p.rank_new_entry, p.in_top, p.is_new, ${CROSS_BORDER_EXPR} AS is_cross_border,
+  p.rank_interval_days, p.rank_delta_7d, p.rank_new_entry, p.in_top, p.is_new, ${CROSS_BORDER_EXPR} AS is_cross_border,
   p.listed_at, p.first_seen_at, p.last_seen_at, p.seller_type, p.shop_id, p.shop_name, p.score,
   ${excludedShopProductSql('p')} AS is_excluded_shop,
   p.category, p.category_source, p.category_manual, p.category_path, ap.category_std AS ai_category_std,
@@ -118,6 +118,7 @@ export function mapRow(r: Row): ProductRow {
             trackId: r.rank_track_id,
             trackName: r.rank_track_name ?? '',
             delta7d: r.rank_delta_7d,
+            intervalDays: r.rank_interval_days,
             newEntry: r.rank_new_entry,
           }
         : null,

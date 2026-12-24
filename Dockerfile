@@ -19,6 +19,18 @@ RUN pnpm --filter @radar/web build \
  && pnpm --filter @radar/server build \
  && pnpm --filter @radar/server deploy --prod --legacy /out --registry="$NPM_REGISTRY"
 
+FROM node:22-bookworm-slim AS hub
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && echo '{"type":"module"}' > package.json
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3380 PUBLIC_DIR=/app/public DISABLE_LOCAL_SCRAPER=true
+COPY --from=build /out/node_modules ./node_modules
+COPY --from=build --chown=node:node /src/apps/server/dist ./dist
+COPY --from=build --chown=node:node /src/apps/web/dist ./public
+USER node
+EXPOSE 3380
+HEALTHCHECK --interval=10s --timeout=4s --retries=6 CMD curl -fsS http://127.0.0.1:3380/api/health || exit 1
+CMD ["node", "dist/main.js"]
+
 # 运行时基础层：预先装好 Xvfb 与浏览器，业务代码更新时命中缓存（重建仅需十余秒）
 FROM node:22-bookworm-slim AS runtime-base
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
@@ -34,7 +46,7 @@ RUN ./node_modules/.bin/patchright install --with-deps chromium \
  && chown -R node:node /app /ms-playwright \
  && echo '{"type":"module"}' > package.json
 
-FROM runtime-base
+FROM runtime-base AS full
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3380 \

@@ -4,12 +4,17 @@
  */
 import { createHash } from 'node:crypto';
 import os from 'node:os';
-import { runWeeklyAgent } from './weeklyAgent';
+import { resolveWorkerProxy, parseWorkerProxyMap } from './workerProxy';
+import { runWeeklyAgent, runWeeklyAgentDrain } from './weeklyAgent';
 import type { CollectorConfig, Observation, ObservationSource, Platform } from '@radar/contracts';
 import type { StoredScraperConfig } from './scraper/config';
 import { directJsonPost } from './scraper/directHttp';
 import { classifyGateType } from './scraper/gateCenter';
-import { OBSERVATION_SOURCE_PRIORITY, runPatchrightScrape, type ScrapeProgressPayload } from './scraper/patchrightEngine';
+import {
+  OBSERVATION_SOURCE_PRIORITY,
+  runPatchrightScrape,
+  type ScrapeProgressPayload,
+} from './scraper/patchrightEngine';
 
 const HUB_URL = (process.env.WORKER_HUB_URL || '').trim().replace(/\/+$/, '');
 const TOKEN = (process.env.WORKER_TOKEN || '').trim();
@@ -26,13 +31,26 @@ if (mode !== 'true' && mode !== 'false') {
   console.error('[weekly] WEEKLY_AGENT_ENABLED 仅接受 true 或 false');
   process.exit(1);
 }
-const weeklyMode = mode === 'true';
+const drain = process.argv.includes('--drain') || process.env.WEEKLY_AGENT_DRAIN === 'true';
+const weeklyMode = mode === 'true' || drain;
+let proxyMap: ReturnType<typeof parseWorkerProxyMap>;
+try {
+  proxyMap = parseWorkerProxyMap(process.env.WORKER_PROXY_MAP);
+} catch {
+  console.error('[worker] WORKER_PROXY_MAP 无效');
+  process.exit(1);
+}
 if (!weeklyMode && (!HUB_URL || !TOKEN)) {
-  console.error('[worker] 缺少环境变量 WORKER_HUB_URL 或 WORKER_TOKEN，请先在 .env.worker 中填写云端地址与 srw_ 令牌');
+  console.error(
+    '[worker] 缺少环境变量 WORKER_HUB_URL 或 WORKER_TOKEN，请先在 .env.worker 中填写云端地址与 srw_ 令牌',
+  );
   process.exit(1);
 }
 
-const WORKER_ID = createHash('md5').update(`standalone:${os.hostname()}:${process.cwd()}`).digest('hex').slice(0, 12);
+const WORKER_ID = createHash('md5')
+  .update(`standalone:${os.hostname()}:${process.cwd()}`)
+  .digest('hex')
+  .slice(0, 12);
 const activeRuns = new Set<string>();
 const busyPlatforms = new Set<Platform>();
 const lastEndMap = new Map<Platform, number>();
@@ -98,7 +116,9 @@ interface StandaloneLeased {
   collector?: CollectorConfig;
 }
 
-async function runTask(job: Required<Pick<StandaloneLeased, 'runId' | 'track' | 'collector'>> & { fromBatch?: boolean }) {
+async function runTask(
+  job: Required<Pick<StandaloneLeased, 'runId' | 'track' | 'collector'>> & { fromBatch?: boolean },
+) {
   const { runId, track, collector } = job;
   activeRuns.add(runId);
   busyPlatforms.add(track.platform);
@@ -201,8 +221,8 @@ async function runTask(job: Required<Pick<StandaloneLeased, 'runId' | 'track' | 
       workerNodeSummary: nodeSummary,
     });
     console.info(`[worker] 完成: ${track.name} -> status=${fin.status}, 入库=${fin.accepted}`);
-  } catch (err) {
-    console.error(`[worker] 失败: ${track.name}:`, (err as Error).message);
+  } catch {
+    console.error('[worker] 采集失败');
     await hubPost('/api/worker/finish', {
       runId,
       trackId: track.id,
@@ -212,7 +232,7 @@ async function runTask(job: Required<Pick<StandaloneLeased, 'runId' | 'track' | 
       pageUrl: track.url,
       pages: 0,
       reason: 'error',
-      message: (err as Error).message.slice(0, 280),
+      message: 'collector_error',
       remainingItems: [],
     }).catch(() => undefined);
   } finally {
@@ -261,8 +281,8 @@ async function main() {
           });
         }
       }
-    } catch (err) {
-      console.warn(`[worker] 心跳/轮询重试中: ${(err as Error).message}`);
+    } catch {
+      console.warn('[worker] 心跳/轮询重试中');
     }
     await new Promise((r) => setTimeout(r, 2200));
   }
@@ -274,20 +294,31 @@ if (weeklyMode) {
     console.error('[weekly] 需要独立的 WEEKLY_AGENT_TOKEN');
     process.exitCode = 1;
   } else {
-    void runWeeklyAgent(HUB_URL, weeklyToken, (input) =>
+    const run = drain ? runWeeklyAgentDrain : runWeeklyAgent;
+    void run(HUB_URL, weeklyToken, (input) =>
       runPatchrightScrape({
         ...input,
-        config: { ...baseCfg, workerToken: '', manualIntervention: false },
-        proxyUrl: PROXY_URL,
+        config: {
+          ...baseCfg,
+          workerToken: '',
+          manualIntervention: false,
+          sessionWarmup: false,
+          temuCdpEnabled: false,
+        },
+        weekly: true,
+        proxyUrl: resolveWorkerProxy(input.platform, input.site, proxyMap, PROXY_URL),
         profileKey: `standalone_${input.platform}_${input.site.toLowerCase()}`,
       }),
-    ).then((status) => {
-      console.info('[weekly]', status);
-      if (status !== 'idle' && status !== 'published') process.exitCode = 1;
-    }).catch(() => {
-      console.error('[weekly] 传输或配置异常，请核对服务端任务状态');
-      process.exitCode = 1;
-    });
+    )
+      .then((status) => {
+        console.info('[weekly]', status);
+        if (status !== 'idle' && status !== 'published' && status !== 'drain-complete' && status !== 'drain-limit')
+          process.exitCode = 1;
+      })
+      .catch(() => {
+        console.error('[weekly] 传输或配置异常，请核对服务端任务状态');
+        process.exitCode = 1;
+      });
   }
 } else {
   void main();

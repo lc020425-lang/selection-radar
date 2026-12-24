@@ -1,3 +1,5 @@
+import { policy, pausedKeys, allowedSql } from '../config';
+import { ensureRunnable } from '../collectionPolicy';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import type {
@@ -125,6 +127,7 @@ export function getHubRemoteBatchStatus(): BatchQueueStatus {
 }
 
 export async function enqueueSingleTrackForRemoteWorker(db: Db, trackId: number): Promise<void> {
+  await ensureRunnable(db,trackId);
   const { rows } = await db.query<{ id: number; platform: Platform; name: string }>(
     `SELECT id, platform, name FROM tracks WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL`,
     [trackId],
@@ -142,7 +145,8 @@ export async function enqueueRemoteBatchTracks(
   input: BatchRunRequest,
 ): Promise<{ enqueued: number; status: BatchQueueStatus }> {
   const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
-  const params: unknown[] = [];
+  const params: unknown[] = [pausedKeys(policy(db))];
+  conds.push(allowedSql('t','$1'));
 
   if (input.trackIds && input.trackIds.length > 0) {
     params.push(input.trackIds);
@@ -274,11 +278,11 @@ export async function leaseNextTaskForWorker(
        WHERE t.weekly_executor IS NULL AND t.enabled = TRUE
          AND t.archived_at IS NULL
          AND t.next_due_at <= now()
-         AND NOT (t.platform = ANY($1::text[]))
+         AND NOT (t.platform = ANY($1::text[])) AND ${allowedSql('t','$2')}
          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.track_id = t.id AND r.status = 'leased')
        ORDER BY t.priority DESC, t.next_due_at ASC, t.id ASC
        LIMIT 1`,
-      [[...busySet]],
+      [[...busySet],pausedKeys(policy(db))],
     );
     if (dueRes.rows[0]) {
       chosenId = Number(dueRes.rows[0].id);
@@ -298,10 +302,10 @@ export async function leaseNextTaskForWorker(
       max_pages: number;
     }>(
       `SELECT id, platform, site, name, url, target_count, max_pages
-       FROM tracks
-       WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL
+       FROM tracks t
+       WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL AND ${allowedSql('t','$2')}
        FOR UPDATE SKIP LOCKED`,
-      [chosenId],
+      [chosenId,pausedKeys(policy(db))],
     );
     const track = trRes.rows[0];
     if (!track) return { leased: false };
