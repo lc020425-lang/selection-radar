@@ -98,7 +98,7 @@ async function pickRank(db: Queryable, productId: number, todayDay: string): Pro
 async function pickPausedRank(db: Queryable, productId: number): Promise<RankRow | null> {
   const { rows } = await db.query<RankRow>(
     `WITH appearances AS (
-       SELECT DISTINCT ON (rr.track_id) rr.track_id,rr.run_id,rr.rank,rr.natural_rank,rr.rank_date,r.finished_at
+       SELECT DISTINCT ON (rr.track_id) rr.track_id,rr.run_id,rr.rank,rr.natural_rank,rr.rank_date,r.finished_at,r.platform,r.site
        FROM run_ranks rr JOIN runs r ON r.id=rr.run_id AND r.track_id=rr.track_id
        WHERE rr.product_id=$1 AND r.status='succeeded'
        ORDER BY rr.track_id,r.finished_at DESC NULLS LAST,r.leased_at DESC,r.id DESC
@@ -107,7 +107,7 @@ async function pickPausedRank(db: Queryable, productId: number): Promise<RankRow
             (a.run_id=latest.id) AS is_current
      FROM appearances a JOIN tracks t ON t.id=a.track_id
      CROSS JOIN LATERAL (
-       SELECT id FROM runs WHERE track_id=a.track_id AND status='succeeded'
+       SELECT id FROM runs WHERE track_id=a.track_id AND status='succeeded' AND platform=a.platform AND site=a.site
        ORDER BY finished_at DESC NULLS LAST,leased_at DESC,id DESC LIMIT 1
      ) latest
      ORDER BY is_current DESC, CASE WHEN a.run_id=latest.id THEN a.rank END,

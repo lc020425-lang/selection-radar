@@ -74,11 +74,24 @@ FROM tracks WHERE archived_at IS NULL GROUP BY 1,2,3,4 ORDER BY 1,2,3,4;
 SELECT (SELECT count(*) FROM products) AS products,(SELECT count(*) FROM observations) AS observations,
        (SELECT count(*) FROM run_ranks) AS ranks,(SELECT count(*) FROM product_daily) AS days,
        (SELECT count(*) FROM runs) AS runs,(SELECT count(*) FROM metric_queue) AS metrics_waiting;
-WITH w AS (SELECT id,in_top,best_rank,rank_track_id,metrics_at,last_seen_at FROM products WHERE lower(platform)='walmart' AND upper(trim(site))='US'),
+WITH w AS (SELECT id,in_top,best_rank,best_natural_rank,rank_track_id,metrics_at,last_seen_at FROM products WHERE lower(platform)='walmart' AND upper(trim(site))='US'),
 last_ok AS (SELECT DISTINCT ON (track_id) id,track_id,accepted_count FROM runs
  WHERE platform='walmart' AND site='US' AND status='succeeded' AND track_id IS NOT NULL
  ORDER BY track_id,finished_at DESC NULLS LAST,leased_at DESC,id DESC),
 ranked AS (SELECT rr.track_id,rr.product_id,rr.rank FROM run_ranks rr JOIN last_ok r ON r.id=rr.run_id),
+-- Include dropped products and products seen only on partial/failed lists.
+appearance AS (
+ SELECT DISTINCT ON (rr.product_id,rr.track_id) rr.product_id,rr.track_id,rr.rank,rr.natural_rank,
+        r.finished_at,r.id=last_ok.id AS is_current
+ FROM run_ranks rr JOIN runs r ON r.id=rr.run_id AND r.track_id=rr.track_id
+ JOIN last_ok ON last_ok.track_id=rr.track_id JOIN w ON w.id=rr.product_id
+ WHERE r.status='succeeded' AND r.platform='walmart' AND r.site='US'
+ ORDER BY rr.product_id,rr.track_id,r.finished_at DESC NULLS LAST,r.leased_at DESC,r.id DESC
+),
+representative AS (
+ SELECT DISTINCT ON (product_id) product_id,track_id,rank,natural_rank FROM appearance
+ ORDER BY product_id,is_current DESC,CASE WHEN is_current THEN rank END,finished_at DESC NULLS LAST,rank,track_id
+),
 latest_per_track AS (SELECT DISTINCT ON (track_id) id,track_id,status FROM runs
  WHERE platform='walmart' AND site='US' AND status<>'leased' AND track_id IS NOT NULL
  ORDER BY track_id,finished_at DESC NULLS LAST,id DESC)
@@ -90,6 +103,10 @@ SELECT count(*) AS walmart_us_products,
        (SELECT count(*) FROM latest_per_track WHERE status<>'succeeded') AS latest_run_not_success,
        (SELECT count(*) FROM last_ok r WHERE accepted_count<>(SELECT count(*) FROM ranked rr WHERE rr.track_id=r.track_id)) AS last_ok_size_mismatch,
        count(*) FILTER (WHERE w.in_top IS DISTINCT FROM EXISTS (SELECT 1 FROM ranked k WHERE k.product_id=w.id)) AS in_top_mismatch,
-       count(*) FILTER (WHERE w.in_top AND NOT EXISTS(SELECT 1 FROM ranked k WHERE k.product_id=w.id AND k.track_id=w.rank_track_id AND k.rank=w.best_rank)) AS verify_displayed_rank
-FROM w;
+       count(*) FILTER (WHERE ROW(w.best_rank,w.best_natural_rank,w.rank_track_id)
+                        IS DISTINCT FROM ROW(b.rank,b.natural_rank,b.track_id)) AS verify_displayed_rank,
+       count(*) FILTER (WHERE b.product_id IS NULL AND w.best_rank IS NOT NULL) AS rank_without_success,
+       count(*) FILTER (WHERE w.last_seen_at<now()-interval '45 days' AND ROW(w.best_rank,w.best_natural_rank,w.rank_track_id)
+                        IS DISTINCT FROM ROW(b.rank,b.natural_rank,b.track_id)) AS older_rank_mismatch
+FROM w LEFT JOIN representative b ON b.product_id=w.id;
 COMMIT;
