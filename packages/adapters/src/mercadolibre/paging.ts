@@ -35,7 +35,7 @@ export function buildMercadoLibreDesdeUrl(currentUrl: URL, nextPage: number): st
   return u.href !== currentUrl.href ? u.href : null;
 }
 
-export function findMercadoLibreNextPageUrl(doc: Document, currentUrl: URL): string | null {
+export function findMercadoLibreNextPageUrl(doc: Document, currentUrl: URL, explicitOnly = false): string | null {
   for (const el of doc.querySelectorAll<HTMLAnchorElement>(
     '.andes-pagination a[href], .andes-pagination a[data-andes-pagination-control="next"], .andes-pagination a[title="Siguiente"], .andes-pagination a[title="Seguinte"]',
   )) {
@@ -47,6 +47,7 @@ export function findMercadoLibreNextPageUrl(doc: Document, currentUrl: URL): str
       const full = absUrl(rawHref, currentUrl.href);
       if (full && full !== currentUrl.href) return full;
     }
+    if (explicitOnly) return null;
     const nextPage = mercadoLibrePageNumber(currentUrl, doc) + 1;
     return buildMercadoLibreDesdeUrl(currentUrl, nextPage);
   }

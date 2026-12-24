@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'patchright';
 import { expect, it, vi } from 'vitest';
+import { parseHtmlWithAdapters } from '../src/scraper/commercialApiEngine';
 import { loadScraperConfig } from '../src/scraper/config';
 import { runPatchrightScrape } from '../src/scraper/patchrightEngine';
 import { planWeek } from '../src/weekly';
@@ -25,6 +26,8 @@ function fixture(page: number, pager: string) {
 it.each([
   { name: 'duplicate middle page', pager: [next(2), next(3), ''], maxPages: 3, publish: false },
   { name: 'page limit with another link', pager: [next(2)], maxPages: 1, publish: false },
+  { name: 'cross-market link', pager: ['<a class="pagination__next" href="https://www.ebay.ca/b/test">Next</a>'], maxPages: 3, publish: false },
+  { name: 'cross-platform link', pager: ['<a class="pagination__next" href="https://www.amazon.com/test">Next</a>'], maxPages: 3, publish: false },
   { name: 'stalled load more', pager: ['<button>Load more</button>'], maxPages: 1, publish: false },
   { name: 'active self-link', pager: ['<a class="pagination__next" href="' + root + '">Next</a>'], maxPages: 1, publish: false },
   { name: 'natural end', pager: [''], maxPages: 3, publish: true },
@@ -38,12 +41,16 @@ it.each([
   const dir = await mkdtemp(path.join(os.tmpdir(), 'radar-pager-'));
   vi.stubEnv('SCRAPER_PROFILES_DIR', dir);
   const visits: number[] = [];
+  let unrelatedNavigations = 0;
   const launch = chromium.launchPersistentContext.bind(chromium);
   const hook = vi.spyOn(chromium, 'launchPersistentContext').mockImplementation(async (profile, options) => {
     const ctx = await launch(profile, { ...options, serviceWorkers: 'block' });
     await ctx.route('**/*', (route) => {
       const url = new URL(route.request().url());
-      if (url.origin + url.pathname !== root) return route.abort();
+      if (url.origin + url.pathname !== root) {
+        if (route.request().isNavigationRequest()) unrelatedNavigations++;
+        return route.abort();
+      }
       const n = Number(url.searchParams.get('_pgn') ?? 1);
       visits.push(n);
       return route.fulfill({ status: 200, contentType: 'text/html', body: fixture(publish && n === 2 ? 3 : n, pager[n - 1] ?? '') });
@@ -64,6 +71,7 @@ it.each([
         pacing: { ...input.pacing, idleScrollsBeforeEnd: 2, waitMinMs: 800, waitMaxMs: 1500 },
         config: { ...cfg, sessionWarmup: false, manualIntervention: false, headless: true, persistProfile: true },
       }));
+    expect(unrelatedNavigations).toBe(0);
     expect(visits).toEqual(pager.length >= 2 ? [1, 2] : [1]);
     const count = pager.length === 2 ? 50 : 25;
     expect(status).toBe(publish ? 'published' : 'incomplete');
@@ -81,3 +89,10 @@ it.each([
     await rm(dir, { recursive: true, force: true });
   }
 }, 65_000);
+
+it.each(['', '#', 'https://listado.mercadolibre.com.mx/test'])('does not invent a weekly offset for an unresolvable MX pager (%s)', (href) => {
+  const url = 'https://listado.mercadolibre.com.mx/test';
+  const page = '<div class="andes-pagination"><a title="Siguiente" href="' + href + '">Siguiente</a></div>';
+  expect(parseHtmlWithAdapters(page, url, [], 1).nextPageUrl).toContain('_Desde_49');
+  expect(parseHtmlWithAdapters(page, url, [], 1, true).nextPageUrl).toBeNull();
+});

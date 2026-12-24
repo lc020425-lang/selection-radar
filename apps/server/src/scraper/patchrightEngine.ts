@@ -467,6 +467,9 @@ async function advanceList(page: Page, allowClick: boolean, checkPager: boolean)
         ' .andes-pagination [data-andes-pagination-control="next"], [rel="next"], button[aria-label="Next"]',
       );
       if ([...possibleNext].some(usable)) return 'unconfirmed';
+      const mlNext = [...document.querySelectorAll('.andes-pagination a, .andes-pagination button')].some((el) =>
+        usable(el) && /siguiente|seguinte|next/i.test([el.textContent, el.getAttribute('title'), el.getAttribute('aria-label')].join(' ')));
+      if (mlNext) return 'unconfirmed';
     }
     return 'end';
   }, { allowClick, checkPager }).catch(() => 'unconfirmed');
@@ -784,7 +787,7 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
           break;
         }
 
-        const parsed = parseHtmlWithAdapters(html, curUrl, input.riskKeywords, pageNum);
+        const parsed = parseHtmlWithAdapters(html, curUrl, input.riskKeywords, pageNum, input.weekly);
         // 仅当 API 截包与 SSR 均未命中（仅剩 DOM 卡片）时，再尝试读取页面内存 React Fiber 兜底补齐
         if (input.platform === 'temu' && !softBlock && !parsed.risk && networkQueue.length === 0 && parsed.source === 'dom') {
           const fiberGoods = await page
@@ -1051,6 +1054,12 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
         }
         unsupportedStreak = 0;
 
+        if (input.weekly && parsed.platform !== input.platform) {
+          finishReason = 'error';
+          finishMessage = '页面平台与周任务不一致';
+          abortedOrDone = true;
+          break;
+        }
         if (parsed.platform === input.platform && parsed.site && parsed.site !== input.site) {
           finishReason = 'error';
           finishMessage = `页面站点（${parsed.site}）与任务站点（${input.site}）不一致，请检查所用代理 IP 地区`;
@@ -1261,11 +1270,20 @@ export async function runPatchrightScrape(input: ScrapeExecutionInput): Promise<
           finishReason = 'list_exhausted';
           break;
         }
-        if (pageNum >= maxPages || visited.has(nextUrl)) {
+        const next = URL.parse(nextUrl);
+        const adapter = next && findAdapter(ALL_ADAPTERS, next);
+        if (!next || !adapter || next.username || next.password || next.protocol !== new URL(input.url).protocol ||
+            adapter.platform !== input.platform || adapter.site(next) !== input.site ||
+            !isOnExpectedTargetPage(input.url, next.href)) {
+          finishMessage = '下一页与已授权的榜单、平台或站点不一致';
+          break;
+        }
+        next.hash = '';
+        if (pageNum >= maxPages || visited.has(next.href)) {
           finishMessage = '分页已达上限或发生循环，仍有下一页';
           break;
         }
-        currentUrl = nextUrl;
+        currentUrl = next.href;
         continue;
       }
       if (pageNum >= maxPages || observedOnPage === 0) {

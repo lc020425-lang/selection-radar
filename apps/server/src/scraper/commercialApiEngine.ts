@@ -127,6 +127,7 @@ export function parseHtmlWithAdapters(
   pageUrl: string,
   riskKeywords: string[],
   pageNum: number,
+  explicitNextOnly = false,
 ): {
   supported: boolean;
   platform: Platform | null;
@@ -163,7 +164,7 @@ export function parseHtmlWithAdapters(
       ...it,
       position: it.position ? { ...it.position, page: pageNum } : null,
     }));
-    const nextPageUrl = adapter.findNextPageUrl?.(win.document as unknown as Document, urlObj) ?? null;
+    const nextPageUrl = adapter.findNextPageUrl?.(win.document as unknown as Document, urlObj, explicitNextOnly) ?? null;
     return {
       supported: true,
       platform: adapter.platform,
