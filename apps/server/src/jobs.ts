@@ -1,3 +1,4 @@
+import { planWeek } from './weekly';
 import type { Config } from './config';
 import type { Db } from './db';
 import { reconcileProxies, scheduleDueScraperTracks } from './scraper/service';
@@ -18,6 +19,14 @@ interface Job {
 export function startJobs(db: Db, config: Config): () => void {
   let lastNightly = '';
   const jobs: Job[] = [
+    {
+      name: 'weekly',
+      everyMs: 60_000,
+      lockId: 7301109,
+      run: async () => {
+        if (config.weeklyEnabled) await planWeek(db, config.timeZone, config.pausedTargets);
+      },
+    },
     {
       name: 'reap-runs',
       everyMs: 25_000,
@@ -116,7 +125,10 @@ export function startJobs(db: Db, config: Config): () => void {
     }
     schedule(job, again ? 50 : job.everyMs);
   };
-  for (const job of jobs) schedule(job, 1_000);
+  for (const job of jobs) {
+    if (config.disableLocalScraper && ['scraper-scheduler', 'proxy-subscription-refresh'].includes(job.name)) continue;
+    schedule(job, 1_000);
+  }
   return () => {
     stopped = true;
     for (const t of timers) clearTimeout(t);

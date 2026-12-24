@@ -1,7 +1,6 @@
 import type {
   FinishRequest,
   FinishResponse,
-  Platform,
   ScrapeRunIngestRequest,
   ScrapeRunIngestResponse,
 } from '@radar/contracts';
@@ -9,8 +8,9 @@ import { scrapeRunIngestSchema } from '@radar/contracts';
 import { decideRunStatus, nextDueAt } from '@radar/domain';
 import type { Db, Queryable, Tx } from '../db';
 import { withTx } from '../db';
-import { badRequest, notFound } from '../http';
-import { ingestBatch } from './ingest';
+import { badRequest, conflict, notFound } from '../http';
+import { ensureActiveMarket, lockLegacyRun, type LegacyRun } from '../collectionPolicy';
+import { ingestInTransaction } from './ingest';
 import { loadRates, logEvent } from './settings';
 
 /** 运行结束后更新任务的下次时间和连续失败次数。 */
@@ -40,7 +40,7 @@ async function releaseTrack(tx: Queryable, trackId: number, status: string): Pro
 /**
  * 按「页码 → 页内位置」给本次运行的商品排名（同一商品取最靠前的位置），并算出剔除广告后的自然排名。
  */
-async function computeRunRanks(tx: Tx, runId: string, timeZone: string): Promise<number> {
+export async function computeRunRanks(tx: Tx, runId: string, timeZone: string): Promise<number> {
   const { rowCount } = await tx.query(
     `WITH firsts AS (
        SELECT DISTINCT ON (o.product_id) o.product_id, o.page, o.idx, o.sponsored
@@ -72,13 +72,15 @@ async function finalize(
   run: { id: string; track_id: number | null; target_count: number; accepted_count: number; cancel_requested: boolean },
   outcome: { status: string; reason: string | null; message: string | null; pages?: number },
   timeZone: string,
+  reaping = false,
 ): Promise<void> {
-  await tx.query(
+  const updated = await tx.query(
     `UPDATE runs SET status = $2, end_reason = $3, message = $4, finished_at = now(),
        pages = GREATEST(pages, COALESCE($5, pages))
-     WHERE id = $1`,
-    [run.id, outcome.status, outcome.reason, outcome.message, outcome.pages ?? null],
+     WHERE id = $1 AND status = 'leased' AND ($6::boolean OR lease_expires_at > clock_timestamp())`,
+    [run.id, outcome.status, outcome.reason, outcome.message, outcome.pages ?? null, reaping],
   );
+  if (!updated.rowCount) throw conflict('任务已结束或租约过期');
   if (run.accepted_count > 0) await computeRunRanks(tx, run.id, timeZone);
   if (run.track_id) {
     await releaseTrack(tx, run.track_id, outcome.status);
@@ -92,177 +94,79 @@ async function finalize(
   }
 }
 
-export async function finishRun(
-  db: Db,
-  runId: string,
-  body: FinishRequest,
-  timeZone: string,
-): Promise<FinishResponse | null> {
-  return withTx(db, async (tx) => {
-    const { rows } = await tx.query<{
-      id: string;
-      track_id: number | null;
-      status: string;
-      target_count: number;
-      accepted_count: number;
-      cancel_requested: boolean;
-      platform: string;
-      track_kind: 'list' | 'shop' | null;
-    }>(
-      `SELECT r.*, t.kind AS track_kind
-       FROM runs r LEFT JOIN tracks t ON t.id = r.track_id
-       WHERE r.id = $1 FOR UPDATE OF r`,
-      [runId],
-    );
-    const run = rows[0];
-    if (!run) return null;
-    if (run.status !== 'leased') return { status: run.status as FinishResponse['status'], accepted: run.accepted_count };
-
-    const status = run.cancel_requested
-      ? 'cancelled'
-      : decideRunStatus({
-          reason: body.reason,
-          accepted: run.accepted_count,
-          targetCount: run.target_count,
-          trackKind: run.track_kind ?? 'list',
-        });
-    await finalize(tx, run, { status, reason: body.reason, message: body.message, pages: body.pages }, timeZone);
-    if (status === 'blocked' || status === 'failed') {
-      await logEvent(tx, {
-        level: 'warn',
-        kind: `run.${status}`,
-        actor: 'scraper',
-        message: `${run.platform} 任务${status === 'blocked' ? '遇到风控' : '失败'}：${body.message ?? body.reason}`,
-        detail: { runId, trackId: run.track_id, accepted: run.accepted_count },
+async function finishLocked(tx: Tx, run: LegacyRun, body: FinishRequest, timeZone: string): Promise<FinishResponse> {
+  const status = run.cancel_requested
+    ? 'cancelled'
+    : decideRunStatus({
+        reason: body.reason,
+        accepted: run.accepted_count,
+        targetCount: run.target_count,
+        trackKind: run.track_kind,
       });
-    }
-    return { status, accepted: run.accepted_count };
-  });
+  await finalize(tx, run, { status, reason: body.reason, message: body.message, pages: body.pages }, timeZone);
+  if (status === 'blocked' || status === 'failed') {
+    await logEvent(tx, {
+      level: 'warn',
+      kind: `run.${status}`,
+      actor: 'scraper',
+      message: `${run.platform} 任务${status === 'blocked' ? '遇到风控' : '失败'}：${body.message ?? body.reason}`,
+      detail: { runId: run.id, trackId: run.track_id, accepted: run.accepted_count },
+    });
+  }
+  return { status, accepted: run.accepted_count };
 }
 
-/**
- * 采集完成一次性事务写库核心入口（内置 Patchright / 商业 API / 远程 Worker 共用）：
- * 汇率折算 → products & observations 写入 → 榜单自然排名计算 → 触发销量与翻译队列。
- */
+export async function finishRun(db: Db, runId: string, body: FinishRequest, timeZone: string) {
+  return withTx(db, async (tx) => finishLocked(tx, await lockLegacyRun(db, tx, runId), body, timeZone));
+}
+
+/** Legacy finish is a single transaction. Passive imports are explicit, with neither runId nor trackId. */
 export async function completeScrapeRun(
-  db: Db,
-  rawInput: ScrapeRunIngestRequest,
-  timeZone: string,
+  db: Db, rawInput: ScrapeRunIngestRequest, timeZone: string,
 ): Promise<ScrapeRunIngestResponse> {
   const input = scrapeRunIngestSchema.parse(rawInput);
-  const rates = await loadRates(db);
+  return withTx(db, async (tx) => {
+    let runId = input.runId ?? null;
+    if (!runId && input.trackId) {
+      const created = await tx.query<{ id: string }>(
+        `INSERT INTO runs (track_id, platform, site, status, target_count, bit_profile_name, exit_ip, lease_expires_at)
+         SELECT id,platform,site,'leased',target_count,$2,coalesce($3,proxy_label),now()+interval '10 minutes'
+           FROM tracks WHERE id=$1 AND weekly_executor IS NULL AND archived_at IS NULL
+          FOR UPDATE RETURNING id`,
+        [input.trackId, input.profileLabel ?? null, input.exitIp ?? null],
+      );
+      if (!created.rows[0]) throw notFound('指定的 trackId 不存在或已分配周任务');
+      runId = created.rows[0].id;
+    }
+    const run = runId ? await lockLegacyRun(db, tx, runId, input) : null;
+    const platform = run?.platform ?? input.platform;
+    const site = (run?.site ?? input.site)?.trim().toUpperCase();
+    if (!platform || !site) throw badRequest('未传 runId 或 trackId 时，请至少提供 platform 与 site');
+    if (!run) await ensureActiveMarket(db, platform, site, tx);
 
-  let runId = input.runId ?? null;
-  let platform: Platform | null = input.platform ?? null;
-  let site: string | null = input.site ? input.site.trim().toUpperCase() : null;
-  let pageUrl = input.pageUrl ?? null;
-
-  if (runId) {
-    const r = await db.query<{ id: string; track_id: number | null; platform: Platform; site: string; status: string; track_url?: string }>(
-      `SELECT r.id, r.track_id, r.platform, r.site, r.status, t.url AS track_url
-       FROM runs r LEFT JOIN tracks t ON t.id = r.track_id WHERE r.id = $1`,
-      [runId],
-    );
-    const row = r.rows[0];
-    if (!row) throw notFound('指定的 runId 不存在');
-    platform = platform ?? row.platform;
-    site = site ?? String(row.site).trim();
-    pageUrl = pageUrl ?? row.track_url ?? `https://${platform}.com/`;
-  } else if (input.trackId) {
-    const tr = await db.query<{
-      id: number;
-      platform: Platform;
-      site: string;
-      url: string;
-      target_count: number;
-      proxy_label: string | null;
-    }>('SELECT id, platform, site, url, target_count, proxy_label FROM tracks WHERE id = $1', [input.trackId]);
-    const track = tr.rows[0];
-    if (!track) throw notFound('指定的 trackId 不存在');
-    platform = platform ?? track.platform;
-    site = site ?? String(track.site).trim();
-    pageUrl = pageUrl ?? track.url;
-
-    const created = await db.query<{ id: string }>(
-      `INSERT INTO runs (
-         track_id, platform, site, status, target_count, allocation_mode,
-         bit_profile_name, exit_ip, lease_expires_at
-       )
-       VALUES ($1, $2, $3, 'leased', $4, NULL, $5, $6, now() + interval '10 minutes')
-       RETURNING id`,
-      [
-        track.id,
-        platform,
-        site,
-        track.target_count,
-        input.profileLabel ?? null,
-        input.exitIp ?? track.proxy_label ?? null,
-      ],
-    );
-    runId = created.rows[0]!.id;
-  }
-
-  if (!platform || !site) {
-    throw badRequest('未传 runId 或 trackId 时，请至少提供 platform 与 site');
-  }
-  if (!pageUrl) {
-    pageUrl = `https://www.${platform}.com/`;
-  }
-
-  let accepted = 0;
-  let rejected = 0;
-
-  if (input.items.length > 0) {
-    const ing = await ingestBatch(
-      db,
-      {
-        runId,
-        platform,
-        site,
-        source: input.source,
-        pageUrl,
+    let accepted = 0;
+    let rejected = 0;
+    if (input.items.length && !run?.cancel_requested) {
+      const result = await ingestInTransaction(tx, {
+        runId, platform, site, source: input.source, items: input.items,
+        pageUrl: input.pageUrl ?? run?.url ?? `https://www.${platform}.com/`,
         capturedAt: new Date().toISOString(),
-        items: input.items,
-      },
-      {
-        nodeId: 0,
-        rates,
-        timeZone,
-        passiveEnabled: true,
-      },
-    );
-    accepted = ing.accepted;
-    rejected = ing.rejected;
-  }
-
-  if (!runId) {
-    return {
-      ok: true,
-      runId: null,
-      status: 'succeeded',
-      accepted,
-      rejected,
-    };
-  }
-
-  const fin = await finishRun(
-    db,
-    runId,
-    {
-      reason: input.reason,
-      pages: input.pages,
-      message: input.message ?? null,
-    },
-    timeZone,
-  );
-
-  return {
-    ok: true,
-    runId,
-    status: fin?.status ?? 'succeeded',
-    accepted: fin?.accepted ?? accepted,
-    rejected,
-  };
+      }, { nodeId: 0, rates: await loadRates(tx), timeZone, passiveEnabled: !run });
+      accepted = result.accepted;
+      rejected = result.rejected;
+      if (run) run.accepted_count = result.runAccepted ?? run.accepted_count;
+    }
+    if (!run) return { ok: true, runId: null, status: 'succeeded', accepted, rejected };
+    if (input.runId && !run.cancel_requested && (input.profileLabel || input.exitIp)) {
+      await tx.query(
+        'UPDATE runs SET bit_profile_name=coalesce($2,bit_profile_name), exit_ip=coalesce($3,exit_ip) WHERE id=$1',
+        [run.id, input.profileLabel ?? null, input.exitIp ?? null],
+      );
+    }
+    const fin = await finishLocked(tx, run,
+      { reason: input.reason, pages: input.pages, message: input.message ?? null }, timeZone);
+    return { ok: true, runId, status: fin.status, accepted: fin.accepted, rejected };
+  });
 }
 
 /** 回收超时的运行，释放锁定的任务。 */
@@ -281,7 +185,7 @@ export async function reapExpiredRuns(db: Db, timeZone: string): Promise<number>
        FOR UPDATE SKIP LOCKED`,
     );
     for (const run of rows) {
-      await finalize(tx, run, { status: run.cancel_requested ? 'cancelled' : 'expired', reason: null, message: '采集超时，任务已自动回收' }, timeZone);
+      await finalize(tx, run, { status: run.cancel_requested ? 'cancelled' : 'expired', reason: null, message: '采集超时，任务已自动回收' }, timeZone, true);
     }
     return rows.length;
   });

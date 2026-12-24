@@ -172,6 +172,7 @@ export const productRowSchema = z.object({
       trackId: z.number(),
       trackName: z.string(),
       delta7d: z.number().nullable(),
+      intervalDays: z.number().int().nullable().optional(),
       newEntry: z.boolean(),
     })
     .nullable(),
@@ -650,6 +651,7 @@ export const exchangeRateUpdateSchema = z.object({
 
 export const purgeRequestSchema = z.object({
   confirm: z.literal('清空采集数据'),
+  includePausedPlatforms: z.boolean().default(false),
 });
 
 export const apiErrorSchema = z.object({

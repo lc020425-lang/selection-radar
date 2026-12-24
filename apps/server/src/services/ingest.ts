@@ -2,6 +2,8 @@ import type { IngestResult, Observation, ObservationBatch } from '@radar/contrac
 import { resolveProductCategory, toUsd } from '@radar/domain';
 import type { Db, Tx } from '../db';
 import { withTx } from '../db';
+import { ensureActiveMarket, lockLegacyRun } from '../collectionPolicy';
+import { conflict } from '../http';
 import { chineseTitleFromSource, isGenericTitle } from './titles';
 
 export interface IngestContext {
@@ -216,12 +218,23 @@ async function upsertProduct(
 }
 
 export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
+  return withTx(db, async (tx) => {
+    if (!batch.runId) await ensureActiveMarket(db, batch.platform, batch.site, tx);
+    if (batch.runId) {
+      const run = await lockLegacyRun(db, tx, batch.runId, batch);
+      if (run.cancel_requested) throw conflict('任务已取消');
+    }
+    return ingestInTransaction(tx, batch, ctx);
+  });
+}
+
+export async function ingestInTransaction(tx: Tx, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
   const now = ctx.now ?? new Date();
   const captured = new Date(batch.capturedAt);
   const observedAt = Math.abs(captured.getTime() - now.getTime()) <= MAX_CLOCK_SKEW_MS ? captured : now;
   const items = dedupe(batch.items);
 
-  return withTx(db, async (tx) => {
+  {
     let run: ActiveRun | null = null;
     if (batch.runId) {
       run = await loadActiveRun(tx, batch.runId, ctx.nodeId);
@@ -230,6 +243,7 @@ export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestCo
         run = null;
       }
     }
+    if (batch.runId && !run) throw conflict('任务或站点不匹配，不能转为被动入库');
     if (!run && !ctx.passiveEnabled) {
       return { accepted: 0, rejected: items.length, runAccepted: null, targetReached: false, runActive: !batch.runId };
     }
@@ -301,10 +315,11 @@ export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestCo
            observed_count = observed_count + $2,
            accepted_count = (SELECT count(DISTINCT product_id) FROM observations WHERE run_id = $1 AND page IS NOT NULL),
            heartbeat_at = now()
-         WHERE id = $1 RETURNING accepted_count AS accepted`,
+         WHERE id = $1 AND lease_expires_at > clock_timestamp() AND NOT cancel_requested RETURNING accepted_count AS accepted`,
         [run.id, items.length],
       );
-      runAccepted = rows[0]?.accepted ?? 0;
+      if (!rows[0]) throw conflict('任务已取消或租约过期');
+      runAccepted = rows[0].accepted;
     }
 
     return {
@@ -314,5 +329,5 @@ export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestCo
       targetReached: run != null && runAccepted != null && runAccepted >= run.target_count,
       runActive: batch.runId ? run != null : true,
     };
-  });
+  }
 }

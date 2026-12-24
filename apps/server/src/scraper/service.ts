@@ -1,3 +1,5 @@
+import { policy, pausedKeys } from '../config';
+import { ensureRunnable, ensureLocal, ensureLegacyWorker, legacyAllowedSql } from '../collectionPolicy';
 import type {
   BatchQueueStatus,
   BatchRunRequest,
@@ -866,6 +868,8 @@ export async function executeTrackRun(
   db: Db,
   opts: { trackId: number; triggerSource: 'manual' | 'schedule' | 'batch'; timeZone: string; silentBackground?: boolean },
 ): Promise<{ ok: boolean; runId: string | null; status: string; accepted: number; message: string | null }> {
+  await ensureRunnable(db,opts.trackId);
+  ensureLocal(db);
   if (runningTrackIds.has(opts.trackId)) {
     return { ok: false, runId: null, status: 'leased', accepted: 0, message: '该任务已在执行中' };
   }
@@ -887,7 +891,7 @@ export async function executeTrackRun(
       proxy_label: string | null;
     }>(
       `SELECT id, platform, site, name, url, target_count, max_pages, account_id, proxy_id, proxy_url, proxy_label
-       FROM tracks WHERE id = $1 AND archived_at IS NULL`,
+       FROM tracks WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL`,
       [opts.trackId],
     ),
   ]);
@@ -958,7 +962,9 @@ export async function executeTrackRun(
          track_id, platform, site, status, account_id, proxy_id, target_count,
          allocation_mode, bit_profile_name, exit_ip, progress, lease_expires_at
        )
-       VALUES ($1, $2, $3, 'leased', $4, $5, $6, $7, $8, $9, $10::jsonb, now() + $11 * interval '1 second')
+       SELECT $1, $2, $3, 'leased', $4, $5, $6, $7, $8, $9, $10::jsonb, now() + $11 * interval '1 second'
+       FROM tracks t WHERE t.id=$1 AND t.weekly_executor IS NULL AND t.archived_at IS NULL
+       AND t.platform=$2 AND t.site=$3 AND ${legacyAllowedSql('t', '$12')} FOR UPDATE
        RETURNING id`,
       [
         track.id,
@@ -972,9 +978,11 @@ export async function executeTrackRun(
         pickedProxy.exitLabel.slice(0, 160),
         initialProgress,
         Math.max(180, scraperCfg.timeoutSec + (scraperCfg.manualIntervention ? scraperCfg.manualTimeoutSec : 0) + 60),
+        pausedKeys(policy(db)),
       ],
     );
-    runId = ins.rows[0]!.id;
+    if (!ins.rows[0]) throw badRequest('任务配置已变更');
+    runId = ins.rows[0].id;
 
     const isCancelled = async () => {
       const { rows } = await db.query<{ cancel_requested: boolean; status: string }>(
@@ -1005,7 +1013,7 @@ export async function executeTrackRun(
           nodeId: 0,
           rates,
           timeZone: opts.timeZone,
-          passiveEnabled: true,
+          passiveEnabled: false,
         },
       );
       for (const it of freshOnly) flushedRank.set(it.externalId, batchRank);
@@ -1525,8 +1533,10 @@ export async function resumePausedBatchRuns(
 ): Promise<{ resumed: number; status: BatchQueueStatus }> {
   const cfgCheck = await loadScraperConfig(db);
   if (cfgCheck.engine === 'remote_worker') {
+    ensureLegacyWorker(db);
     return resumeRemotePausedTracks(opts.platform);
   }
+  ensureLocal(db);
   const toResume = opts.platform
     ? batchState.pausedQueue.filter((item) => item.platform === opts.platform)
     : [...batchState.pausedQueue];
@@ -1611,8 +1621,10 @@ export async function enqueueBatchTrackRuns(
   if (curCfg.engine === 'remote_worker') {
     return enqueueRemoteBatchTracks(db, input);
   }
-  const conds: string[] = ['t.archived_at IS NULL', 't.enabled = TRUE'];
-  const params: unknown[] = [];
+  ensureLocal(db);
+  const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
+  const params: unknown[] = [pausedKeys(policy(db))];
+  conds.push(legacyAllowedSql('t','$1'));
 
   if (input.trackIds && input.trackIds.length > 0) {
     params.push(input.trackIds);
@@ -1802,11 +1814,11 @@ export async function scheduleDueScraperTracks(db: Db, timeZone: string): Promis
 
   const { rows } = await db.query<{ id: number }>(
     `SELECT t.id FROM tracks t
-     WHERE t.enabled AND t.archived_at IS NULL AND t.next_due_at <= now()
+     WHERE t.weekly_executor IS NULL AND ${legacyAllowedSql('t','$2')} AND t.enabled AND t.archived_at IS NULL AND t.next_due_at <= now()
        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.track_id = t.id AND r.status = 'leased')
      ORDER BY t.priority DESC, t.next_due_at ASC, t.id
      LIMIT $1`,
-    [slots],
+    [slots,pausedKeys(policy(db))],
   );
 
   let launched = 0;

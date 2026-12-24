@@ -32,9 +32,17 @@ export interface Config {
   /** 单次采集任务租约最长容忍秒数（超时未回传结果自动回收）。 */
   leaseSec: number;
   disableJobs: boolean;
+  pausedTargets: string[];
+  disableLocalScraper?: boolean;
+  disableLegacyWorker?: boolean;
+  weeklyEnabled?: boolean;
+  weeklyWorkers?: string;
 }
 
 export function loadConfig(env: Partial<Config> = {}): Config {
+  const hubOnly = str('RADAR_HUB') === 'true';
+  const legacy = str('DISABLE_LEGACY_WORKER');
+  const disableLegacyWorker = legacy === '' ? undefined : legacy !== 'false';
   return {
     databaseUrl: str('DATABASE_URL', 'postgresql://radar:radar@127.0.0.1:5440/radar'),
     host: str('HOST', '127.0.0.1'),
@@ -43,12 +51,45 @@ export function loadConfig(env: Partial<Config> = {}): Config {
     adminUsername: str('ADMIN_USERNAME', 'radar'),
     adminPassword: str('ADMIN_PASSWORD'),
     translatorUrl: str('TRANSLATOR_URL').replace(/\/+$/, ''),
-    cookieSecure: (['true', 'false'].includes(str('COOKIE_SECURE')) ? str('COOKIE_SECURE') : 'auto') as Config['cookieSecure'],
+    cookieSecure: (['true', 'false'].includes(str('COOKIE_SECURE'))
+      ? str('COOKIE_SECURE')
+      : 'auto') as Config['cookieSecure'],
     trustProxy: str('TRUST_PROXY') === 'true',
     publicDir: str('PUBLIC_DIR', path.resolve(here, '../../web/dist')),
     sessionDays: int('SESSION_DAYS', 30),
     leaseSec: int('LEASE_SEC', 600),
+    pausedTargets: str('PAUSED_TARGETS')
+      .split(',')
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean),
+    disableLocalScraper: hubOnly || str('DISABLE_LOCAL_SCRAPER') === 'true',
+    disableLegacyWorker: hubOnly || disableLegacyWorker,
+    weeklyEnabled: str('WEEKLY_ENABLED') === 'true',
+    weeklyWorkers: str('WEEKLY_WORKERS', '[]'),
     disableJobs: str('DISABLE_JOBS') === 'true',
     ...env,
   };
+}
+
+// Each pool serves one application, including isolated test instances and MCP calls.
+type Policy = Pick<Config, 'pausedTargets' | 'disableLocalScraper' | 'disableLegacyWorker'>;
+export function legacyWorkerDisabled(config: Policy): boolean {
+  return config.disableLegacyWorker ?? !!config.disableLocalScraper;
+}
+const policies = new WeakMap<object, Policy>();
+export function bindPolicy(db: object, config: Policy) {
+  policies.set(db, config);
+}
+export function policy(db: object): Policy {
+  return policies.get(db) ?? loadConfig();
+}
+export function pausedKeys(config: Policy) {
+  return config.pausedTargets.map((x) => x.trim().toLowerCase());
+}
+export function isTargetPaused(config: Policy, platform: string, site: string) {
+  const keys = pausedKeys(config);
+  return keys.includes(platform.toLowerCase()) || keys.includes((platform + ':' + site.trim()).toLowerCase());
+}
+export function allowedSql(alias: string, param: string) {
+  return `NOT (lower(${alias}.platform)=ANY(${param}::text[]) OR lower(${alias}.platform||':'||trim(${alias}.site))=ANY(${param}::text[]))`;
 }

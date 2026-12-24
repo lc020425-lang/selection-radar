@@ -21,9 +21,9 @@ import {
   scraperConfigUpdateSchema,
   scraperTestRequestSchema,
 } from '@radar/contracts';
-import type { Config } from '../config';
+import { legacyWorkerDisabled, type Config } from '../config';
 import type { Db } from '../db';
-import { badRequest, notFound, parse } from '../http';
+import { badRequest, forbidden, notFound, parse } from '../http';
 import { logEvent } from '../services/settings';
 import {
   batchInitPlatformAccounts,
@@ -89,7 +89,10 @@ export async function registerScraperModule(
 
   // ------------------------------------------------------------ 远程专用采集机（Worker ↔ 云端主库 Hub 通信通道，Bearer srw_...）
   await app.register(async (w) => {
-    w.addHook('preHandler', requireWorker);
+    w.addHook('preHandler', async (req) => {
+      if (legacyWorkerDisabled(config)) throw forbidden('旧远程采集入口已禁用');
+      await requireWorker(req);
+    });
 
     w.post('/api/worker/heartbeat', async (req) => {
       const body = parse(
@@ -117,6 +120,20 @@ export async function registerScraperModule(
         req.body ?? {},
       );
       return leaseNextTaskForWorker(db, body);
+    });
+
+    // Weekly run IDs never accept legacy incremental or passive writes.
+    w.addHook('preHandler', async (req) => {
+      const body = req.body as { runId?: unknown; trackId?: unknown } | null;
+      const run = z.string().uuid().safeParse(body?.runId);
+      const track = z.number().int().positive().safe().safeParse(body?.trackId);
+      if (!run.success && !track.success) return;
+      const blocked = await db.query(
+        `SELECT 1 FROM weekly_tasks WHERE run_id = $1
+         UNION ALL SELECT 1 FROM tracks WHERE id = $2 AND weekly_executor IS NOT NULL LIMIT 1`,
+        [run.data ?? null, track.data ?? null],
+      );
+      if (blocked.rowCount) throw forbidden('请使用周任务接口');
     });
 
     w.post('/api/worker/progress', async (req) => {
@@ -192,24 +209,35 @@ export async function registerScraperModule(
 
   await app.register(async (r) => {
     r.addHook('preHandler', requireAdmin);
+    const localRoutes = new Set([
+      '/api/scraper/test', '/api/scraper/test-cdp', '/api/accounts/:id/login-session', '/api/accounts/:id/import-cookies',
+    ]);
+    r.addHook('preHandler', async (req) => {
+      if (config.disableLocalScraper && localRoutes.has(req.routeOptions.url ?? '')) throw forbidden('本机采集已禁用');
+    });
 
     // 采集引擎配置与测试
-    r.get('/api/scraper/config', async () => toPublicScraperConfig(await loadScraperConfig(db)));
+    r.get('/api/scraper/config', async () =>
+      toPublicScraperConfig(await loadScraperConfig(db), legacyWorkerDisabled(config)),
+    );
 
     r.put('/api/scraper/config', async (req) => {
       const body = parse(scraperConfigUpdateSchema, req.body ?? {});
+      if (legacyWorkerDisabled(config) && (body.rotateHubWorkerToken || body.workerToken || body.workerBridgeEnabled))
+        throw forbidden('旧远程采集入口已禁用');
       const saved = await saveScraperConfig(db, body);
       await logEvent(db, {
         kind: 'settings.scraper',
         actor: req.user!.username,
         message: `更新采集引擎配置（引擎：${saved.engine}，自动定时：${saved.autoSchedule ? '开' : '关'}，远程领单桥接：${saved.workerBridgeEnabled ? '开启' : '关闭'}）`,
       });
-      return toPublicScraperConfig(saved);
+      return toPublicScraperConfig(saved, legacyWorkerDisabled(config));
     });
 
     r.get('/api/scraper/worker-status', async () => getWorkerBridgeStatus(db));
 
     r.post('/api/scraper/test-worker-hub', async (req) => {
+      if (legacyWorkerDisabled(config)) throw forbidden('旧远程采集入口已禁用');
       const body = parse(
         z.object({
           workerHubUrl: z.string().trim().max(500).optional(),

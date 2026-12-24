@@ -100,6 +100,11 @@ import { getSettings, loadRates, logEvent, saveSettings } from './services/setti
 import { listShops } from './services/shops';
 import { createUser, deleteUser, listUsers, updateUser } from './services/users';
 
+import { ensureLocal, ensureLegacyWorker } from './collectionPolicy';
+import { purgeCollection } from './services/purge';
+import { bindPolicy } from './config';
+import { registerWeekly, registerWeeklyAdmin } from './weekly';
+
 export const VERSION = '3.0.0';
 
 const idParam = z.object({ id: z.coerce.number().int().positive() });
@@ -111,6 +116,7 @@ export interface AppDeps {
 }
 
 export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance> {
+  bindPolicy(db, config);
   const app = Fastify({
     logger: process.env.NODE_ENV === 'test' ? false : { level: process.env.LOG_LEVEL ?? 'info' },
     trustProxy: config.trustProxy,
@@ -138,6 +144,7 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
   const requireWorker = makeWorkerGuard(db, config);
 
   // ------------------------------------------------------------ 内置反指纹采集引擎 & 远程专用采集机 Hub & 独立代理池模块
+  registerWeekly(app, db, config);
   await registerScraperModule(app, { db, config, requireAdmin, requireWorker });
 
   // ------------------------------------------------------------ 选品工作台标准 MCP 服务总线（Streamable HTTP + Codex 接入）
@@ -326,6 +333,7 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
     });
 
     r.post('/api/browser/open', async (req) => {
+      ensureLocal(db);
       const body = parse(cleanViewerOpenRequestSchema, req.body ?? {});
       return openInCleanViewer(db, body, { isAdmin: req.user!.role === 'admin' });
     });
@@ -406,6 +414,7 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
   // ------------------------------------------------------------ 管理员专属接口（用户管理、采集控制、AI接口密钥、系统配置）
   await app.register(async (r) => {
     r.addHook('preHandler', requireAdmin);
+    registerWeeklyAdmin(r, db, config);
 
     // 多租户账号与权限管理
     r.get('/api/admin/users', async () => listUsers(db));
@@ -518,16 +527,17 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
     });
     r.post('/api/tracks/:id/run-now', async (req) => {
       const { id } = parse(idParam, req.params);
-      if (!(await runTrackNow(db, id))) throw notFound('任务不存在');
-
       const scraperCfg = await loadScraperConfig(db);
+      if (scraperCfg.engine === 'remote_worker') ensureLegacyWorker(db);
+      else ensureLocal(db);
+      if (!(await runTrackNow(db, id))) throw notFound('任务不存在');
       if (scraperCfg.engine === 'remote_worker') {
         await enqueueSingleTrackForRemoteWorker(db, id);
         return { ok: true, started: true, engine: 'remote_worker' };
       }
 
       void executeTrackRun(db, { trackId: id, triggerSource: 'manual', timeZone: config.timeZone }).catch((err) => {
-        app.log.error({ err, trackId: id }, 'executeTrackRun failed');
+        app.log.error({ trackId: id }, 'executeTrackRun failed');
       });
       return { ok: true, started: true, engine: scraperCfg.engine };
     });
@@ -584,25 +594,8 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
 
     // 清空采集数据（保留任一租户有关注/备注/标签/成本的商品）
     r.post('/api/maintenance/purge', async (req) => {
-      parse(purgeRequestSchema, req.body);
-      const result = await withTx(db, async (tx) => {
-        await tx.query(`UPDATE runs SET cancel_requested = TRUE WHERE status = 'leased'`);
-        const { rowCount } = await tx.query(
-          `DELETE FROM products p WHERE p.category_manual IS NULL AND NOT EXISTS (
-             SELECT 1 FROM product_notes n WHERE n.product_id = p.id
-               AND (n.watch IS NOT NULL OR n.note IS NOT NULL OR cardinality(n.tags) > 0 OR n.supply_cost_cny IS NOT NULL))`,
-        );
-        await tx.query('DELETE FROM observations');
-        await tx.query('DELETE FROM run_ranks');
-        await tx.query('DELETE FROM product_daily');
-        await tx.query('DELETE FROM product_clusters');
-        await tx.query('DELETE FROM web_intel_snapshots WHERE product_id IS NULL');
-        await tx.query('DELETE FROM ai_reports');
-        await tx.query(`DELETE FROM runs WHERE status <> 'leased'`);
-        await tx.query('UPDATE tracks SET next_due_at = now(), fail_streak = 0');
-        await tx.query('INSERT INTO metric_queue (product_id) SELECT id FROM products ON CONFLICT DO NOTHING');
-        return rowCount ?? 0;
-      });
+      const body=parse(purgeRequestSchema,req.body);
+      const result=await purgeCollection(db,config,body.includePausedPlatforms);
       await logEvent(db, { level: 'warn', kind: 'maintenance.purge', actor: req.user!.username, message: `清空采集数据，删除 ${result} 个商品` });
       return { deletedProducts: result };
     });

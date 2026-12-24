@@ -22,6 +22,7 @@ import {
 } from '@radar/domain';
 import type { z } from 'zod';
 import type { Db, Queryable } from '../db';
+import { isTargetPaused, policy } from '../config';
 import { forbidden } from '../http';
 import { buildSortedCategoryCounts, loadCustomCategories, setProductsCategory } from './categories';
 import { excludedShopProductSql } from './shopIsolation';
@@ -44,7 +45,7 @@ const SELECT_ROW = `
   p.url, p.image, p.currency, p.price, p.price_usd, p.list_price, p.sold_total, p.sold_precision, p.sold_capped,
   p.sales_7d, p.sales_7d_basis, p.sales_7d_precision, p.sales_growth_7d, p.reviews, p.reviews_7d, p.rating,
   p.best_rank, p.best_natural_rank, p.rank_track_id, t.name AS rank_track_name, t.category_group AS rank_track_category_group,
-  p.rank_delta_7d, p.rank_new_entry, p.in_top, p.is_new, ${CROSS_BORDER_EXPR} AS is_cross_border,
+  p.rank_interval_days, p.rank_delta_7d, p.rank_new_entry, p.in_top, p.is_new, ${CROSS_BORDER_EXPR} AS is_cross_border,
   p.listed_at, p.first_seen_at, p.last_seen_at, p.seller_type, p.shop_id, p.shop_name, p.score,
   ${excludedShopProductSql('p')} AS is_excluded_shop,
   p.category, p.category_source, p.category_manual, p.category_path, ap.category_std AS ai_category_std,
@@ -118,6 +119,7 @@ export function mapRow(r: Row): ProductRow {
             trackId: r.rank_track_id,
             trackName: r.rank_track_name ?? '',
             delta7d: r.rank_delta_7d,
+            intervalDays: r.rank_interval_days,
             newEntry: r.rank_new_entry,
           }
         : null,
@@ -308,14 +310,25 @@ export async function getProductDetail(
   );
   const r = rows[0];
   if (!r) return null;
+  const paused = isTargetPaused(policy(db), r.platform, r.site);
   const [noteRes, dailyRes, rankRes, obsRes] = await Promise.all([
     db.query('SELECT * FROM product_notes WHERE user_id = $1 AND product_id = $2', [userId, id]),
     db.query(
       `SELECT day, sold_total, daily_sold, daily_precision, interpolated, reviews, daily_reviews, rating, price_usd
-       FROM product_daily WHERE product_id = $1 AND day >= current_date - 90 ORDER BY day`,
-      [id],
+       FROM product_daily WHERE product_id = $1 AND day >=
+         (CASE WHEN $2::boolean THEN (SELECT max(day) FROM product_daily WHERE product_id=$1)
+               ELSE current_date END) - 90 ORDER BY day`,
+      [id, paused],
     ),
     db.query(
+      paused ? `WITH successful AS (
+         SELECT DISTINCT ON (rr.rank_date,rr.track_id)
+                rr.rank_date AS day,rr.track_id,t.name AS track_name,rr.rank,rr.natural_rank
+         FROM run_ranks rr JOIN tracks t ON t.id=rr.track_id JOIN runs sr ON sr.id=rr.run_id
+         WHERE rr.product_id=$1 AND sr.status='succeeded'
+         ORDER BY rr.rank_date,rr.track_id,sr.finished_at DESC NULLS LAST,sr.leased_at DESC,sr.id DESC
+       )
+       SELECT * FROM successful WHERE day >= (SELECT max(day)-90 FROM successful) ORDER BY day,track_id` :
       `SELECT rr.rank_date AS day, rr.track_id, t.name AS track_name, min(rr.rank) AS rank, min(rr.natural_rank) AS natural_rank
        FROM run_ranks rr JOIN tracks t ON t.id = rr.track_id
        WHERE rr.product_id = $1 AND rr.rank_date >= current_date - 90

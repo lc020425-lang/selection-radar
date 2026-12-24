@@ -41,5 +41,5 @@ export interface PlatformAdapter {
   /** 无限滚动到底后需要点击的「加载更多」按钮。 */
   findLoadMore?(doc: Document): HTMLElement | null;
   /** 从当前页面分页器提取「下一页」的真实 URL（适用于偏移量不固定的平台，如美客多 _Desde_N）。 */
-  findNextPageUrl?(doc: Document, currentUrl: URL): string | null;
+  findNextPageUrl?(doc: Document, currentUrl: URL, explicitOnly?: boolean): string | null;
 }
