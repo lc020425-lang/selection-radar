@@ -219,7 +219,7 @@ async function upsertProduct(
 
 export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
   return withTx(db, async (tx) => {
-    ensureActiveMarket(db, batch.platform, batch.site);
+    if (!batch.runId) await ensureActiveMarket(db, batch.platform, batch.site, tx);
     if (batch.runId) {
       const run = await lockLegacyRun(db, tx, batch.runId, batch);
       if (run.cancel_requested) throw conflict('任务已取消');

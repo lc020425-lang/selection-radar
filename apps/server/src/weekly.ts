@@ -8,7 +8,8 @@ import { withTx, type Db, type Tx } from './db';
 import { parse, badRequest, conflict, forbidden, unauthorized, HttpError } from './http';
 import { ingestInTransaction } from './services/ingest';
 import { computeRunRanks } from './services/runs';
-import { getSettings, loadRates } from './services/settings';
+import { getSettings, loadRates, logEvent } from './services/settings';
+import { isMarketPaused, lockMarket, marketPausedSql, pauseMarket, pausedMarkets, resumeMarket } from './marketPause';
 
 const week = "date_trunc('week',clock_timestamp() AT TIME ZONE $1)::date";
 const spec = `jsonb_build_object('platform', t.platform, 'site', t.site, 'url', t.url,
@@ -83,22 +84,37 @@ const failRequestSchema = lease
   .strict();
 
 async function claim(db: Db, zone: string, w: Worker, exclude: string[]) {
-  const { rows } = await db.query(
-    `WITH candidate AS (
- SELECT q.run_id FROM weekly_tasks q JOIN tracks t ON t.id=q.track_id
- WHERE ${current} AND q.outcome IS NULL AND (q.expires_at IS NULL OR q.expires_at<=clock_timestamp())
- AND (q.retry_after IS NULL OR q.retry_after<=clock_timestamp())
- AND NOT (t.platform=ANY($4::text[])) AND ${allowedSql('t', '$5')}
- ORDER BY t.priority DESC,q.attempts,q.track_id LIMIT 1 FOR UPDATE OF q,t SKIP LOCKED)
- UPDATE weekly_tasks q SET lease_id=gen_random_uuid(),expires_at=${duration(w)}
- FROM candidate c WHERE q.run_id=c.run_id
- RETURNING q.run_id AS "runId",q.track_id AS "trackId",q.week_start AS "weekStart",
- q.lease_id AS "leaseId", q.expires_at AS "expiresAt", q.spec`,
-    [zone, w.id, w.executor, exclude, pausedKeys(policy(db))],
-  );
-  const task = rows[0] ?? null;
-  if (task && w.executor === 'agent') task.collector = (await getSettings(db)).collector;
-  return { task };
+  return withTx(db, async (tx) => {
+    const { rows } = await tx.query<{ run_id: string; spec: Spec }>(
+      `SELECT q.run_id,q.spec FROM weekly_tasks q JOIN tracks t ON t.id=q.track_id
+       WHERE ${current} AND q.outcome IS NULL AND (q.expires_at IS NULL OR q.expires_at<=clock_timestamp())
+         AND (q.retry_after IS NULL OR q.retry_after<=clock_timestamp())
+         AND NOT (t.platform=ANY($4::text[])) AND ${allowedSql('t', '$5')} AND NOT ${marketPausedSql('t')}
+       ORDER BY t.priority DESC,q.attempts,q.track_id LIMIT 1 FOR UPDATE OF q,t SKIP LOCKED`,
+      [zone, w.id, w.executor, exclude, pausedKeys(policy(db))],
+    );
+    const candidate = rows[0];
+    if (!candidate) {
+      const held = await tx.query(
+        `SELECT FROM tracks t WHERE t.weekly_worker=$1 AND t.weekly_executor=$2
+          AND t.enabled AND t.archived_at IS NULL AND ${marketPausedSql('t')} LIMIT 1`,
+        [w.id, w.executor],
+      );
+      return held.rowCount ? { task: null, paused: true } : { task: null };
+    }
+    await lockMarket(tx, candidate.spec);
+    if (await isMarketPaused(tx, candidate.spec)) return { task: null, paused: true };
+    const leased = await tx.query(
+      `UPDATE weekly_tasks q SET lease_id=gen_random_uuid(), expires_at=${duration(w)}
+       WHERE q.week_start=${week} AND q.run_id=$2
+       RETURNING q.run_id AS "runId",q.track_id AS "trackId",q.week_start AS "weekStart",
+                 q.lease_id AS "leaseId",q.expires_at AS "expiresAt",q.spec`,
+      [zone, candidate.run_id],
+    );
+    const task = leased.rows[0] ?? null;
+    if (task && w.executor === 'agent') task.collector = (await getSettings(tx)).collector;
+    return { task };
+  });
 }
 
 async function report(db: Db, zone: string, w: Worker, action: string, body: unknown) {
@@ -139,6 +155,8 @@ async function report(db: Db, zone: string, w: Worker, action: string, body: unk
       if (task.result_hash === digest) return { ok: true };
       throw conflict('任务已结束');
     }
+    await lockMarket(tx, task.spec);
+    if (action !== 'fail' && await isMarketPaused(tx, task.spec)) throw conflict('该市场已暂停，停止采集');
     // Check wall clock after acquiring locks and again at the publication boundary.
     const active = `run_id=$2 AND week_start=${week} AND expires_at>clock_timestamp()`;
     const key = [zone, data.runId];
@@ -176,6 +194,10 @@ async function report(db: Db, zone: string, w: Worker, action: string, body: unk
             [...key, attempts, reason, digest],
           );
       if (!result.rowCount) throw conflict('租约已过期');
+      if (restricted || limited) {
+        const timed = limited && !restricted && !failure.permanent && failure.retryAfterSeconds !== undefined;
+        await pauseMarket(tx, task.spec, reason, timed ? delay : null);
+      }
       return { ok: true, retrying, attempts };
     }
     const result = data as Snapshot;
@@ -263,15 +285,30 @@ export function registerWeeklyAdmin(app: FastifyInstance, db: Db, config: Config
  t.platform,t.site,q.executor,q.worker,q.attempts,q.retry_after AS "retryAfter",q.actual_count AS "actualCount",
  q.exhausted,q.last_error_code AS "lastErrorCode",q.expires_at AS "expiresAt",
  CASE WHEN q.outcome IS NOT NULL THEN q.outcome WHEN q.retry_after>now() THEN 'retryWait'
- WHEN q.expires_at>now() THEN 'leased' ELSE 'pending' END AS state
+ WHEN q.expires_at>now() THEN 'leased'
+ WHEN ${marketPausedSql('t')} OR NOT (${allowedSql('t', '$2')}) OR NOT t.enabled OR t.archived_at IS NOT NULL
+   OR t.weekly_executor IS DISTINCT FROM q.executor OR t.weekly_worker IS DISTINCT FROM q.worker
+   OR q.spec IS DISTINCT FROM ${spec} THEN 'paused' ELSE 'pending' END AS state
  FROM weekly_tasks q JOIN tracks t ON t.id=q.track_id WHERE q.week_start=${week} ORDER BY q.track_id`,
-      [config.timeZone],
+      [config.timeZone, pausedKeys(config)],
     );
-    const counts = { pending: 0, leased: 0, retryWait: 0, published: 0, failed: 0 };
+    const counts = { pending: 0, leased: 0, retryWait: 0, published: 0, failed: 0, paused: 0 };
     for (const row of rows) counts[row.state as keyof typeof counts]++;
     const weekStart =
       rows[0]?.weekStart ?? (await db.query(`SELECT ${week} AS day`, [config.timeZone])).rows[0].day;
-    return { weekStart, weeklyEnabled: !!config.weeklyEnabled, counts, tasks: rows };
+    return { weekStart, weeklyEnabled: !!config.weeklyEnabled, counts, tasks: rows,
+      pausedMarkets: await pausedMarkets(db), pausedTargets: pausedKeys(config) };
+  });
+  app.post('/api/weekly/markets/resume', async (req) => {
+    const body = parse(z.object({
+      platform: platformSchema, site: siteSchema, pauseId: z.string().uuid(), confirm: z.literal(true),
+    }).strict(), req.body);
+    return withTx(db, async (tx) => {
+      await resumeMarket(tx, body, body.pauseId);
+      await logEvent(tx, { kind: 'weekly.resume', actor: req.user!.username,
+        message: '人工解除市场访问暂停 ' + body.platform + ':' + body.site });
+      return { ok: true };
+    });
   });
   app.post('/api/weekly/tasks/:runId/retry', async (req) => {
     const { runId } = parse(z.object({ runId: z.string().uuid() }), req.params);
@@ -279,8 +316,9 @@ export function registerWeeklyAdmin(app: FastifyInstance, db: Db, config: Config
       `UPDATE weekly_tasks q SET outcome=NULL,result_hash=NULL,lease_id=NULL,expires_at=NULL,
  retry_after=NULL,attempts=0,last_error_code=NULL
  WHERE week_start=${week} AND run_id=$2 AND (outcome='failed' OR (outcome IS NULL AND retry_after IS NOT NULL))
- AND (outcome='failed' OR expires_at IS NULL OR expires_at<=clock_timestamp()) AND NOT EXISTS(SELECT FROM runs WHERE id=q.run_id)`,
-      [config.timeZone, runId],
+ AND (outcome='failed' OR expires_at IS NULL OR expires_at<=clock_timestamp()) AND NOT EXISTS(SELECT FROM runs WHERE id=q.run_id)
+ AND EXISTS (SELECT FROM tracks t WHERE t.id=q.track_id AND ${allowedSql('t', '$3')} AND NOT ${marketPausedSql('t')})`,
+      [config.timeZone, runId, pausedKeys(config)],
     );
     if (!r.rowCount) throw conflict('仅可重置本周未发布的失败或退避任务');
     return { ok: true };

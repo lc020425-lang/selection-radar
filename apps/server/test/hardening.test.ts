@@ -235,6 +235,12 @@ it('AC4 honors explicit permanent errors, access limits and Retry-After', async 
           await query('SELECT retry_after FROM weekly_tasks WHERE run_id=$1', [task.runId])
         )[0].retry_after.getTime() - Date.now(),
       ).toBeGreaterThan(4990000);
+    if (body.reasonCode && !body.retryAfterSeconds) {
+      const [pause] = (await admin('weekly/status')).json().pausedMarkets;
+      expect(pause).toMatchObject({ platform: 'temu', site: 'US', reasonCode: body.reasonCode });
+      const resume = { platform: 'temu', site: 'US', pauseId: pause.pauseId, confirm: true };
+      expect((await admin('weekly/markets/resume', resume)).statusCode).toBe(200);
+    }
   }
 });
 

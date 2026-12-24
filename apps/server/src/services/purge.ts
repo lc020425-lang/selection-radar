@@ -1,5 +1,6 @@
 import { allowedSql, pausedKeys, type Config } from '../config';
 import { withTx, type Db } from '../db';
+import { marketPausedSql } from '../marketPause';
 
 export function purgeCollection(db: Db, config: Config, includePaused: boolean) {
   return withTx(db, async (tx) => {
@@ -10,7 +11,8 @@ export function purgeCollection(db: Db, config: Config, includePaused: boolean) 
     await tx.query(`CREATE TEMP TABLE protected_markets ON COMMIT DROP AS
  SELECT platform,site FROM runs WHERE status='leased'
  UNION SELECT t.platform,t.site FROM tracks t JOIN weekly_tasks q ON q.track_id=t.id
- WHERE q.outcome IS NULL AND q.expires_at>clock_timestamp()`);
+ WHERE q.outcome IS NULL AND q.expires_at>clock_timestamp()
+ UNION SELECT t.platform,t.site FROM tracks t WHERE ${marketPausedSql('t')}`);
     const removable = (a: string) => `${allowedSql(a, '$1')} AND NOT EXISTS
  (SELECT FROM protected_markets m WHERE m.platform=${a}.platform AND m.site=${a}.site)`;
     await tx.query(

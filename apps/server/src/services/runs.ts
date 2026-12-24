@@ -142,7 +142,7 @@ export async function completeScrapeRun(
     const platform = run?.platform ?? input.platform;
     const site = (run?.site ?? input.site)?.trim().toUpperCase();
     if (!platform || !site) throw badRequest('未传 runId 或 trackId 时，请至少提供 platform 与 site');
-    ensureActiveMarket(db, platform, site);
+    if (!run) await ensureActiveMarket(db, platform, site, tx);
 
     let accepted = 0;
     let rejected = 0;

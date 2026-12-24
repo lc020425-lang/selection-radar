@@ -17,7 +17,7 @@ const taskSchema = lease.extend({
   spec: specSchema,
   collector: collectorConfigSchema,
 });
-const claim = z.object({ task: taskSchema.nullable() });
+const claim = z.object({ task: taskSchema.nullable(), paused: z.boolean().optional() });
 type Collect = (
   input: Pick<
     ScrapeExecutionInput,
@@ -52,8 +52,8 @@ export async function runWeeklyAgent(
       body,
       timeoutMs: action === 'ingest' ? 120_000 : 15_000,
     });
-  const { task } = claim.parse(await post('claim', excludePlatforms.length ? { excludePlatforms } : {}));
-  if (!task) return 'idle';
+  const { task, paused } = claim.parse(await post('claim', excludePlatforms.length ? { excludePlatforms } : {}));
+  if (!task) return paused ? 'paused' : 'idle';
   const { spec, collector, expiresAt, ...key } = task;
   onClaim?.(spec.platform);
   let deadline = Date.parse(expiresAt);
@@ -194,8 +194,8 @@ export async function runWeeklyAgentDrain(
       },
       (p) => paused.add(p),
     );
-    if (status === 'idle') {
-      if (!Number.isFinite(wait)) return paused.size ? 'drain-paused' : 'drain-complete';
+    if (status === 'idle' || status === 'paused') {
+      if (!Number.isFinite(wait)) return status === 'paused' || paused.size ? 'drain-paused' : 'drain-complete';
       await sleep(Math.min(wait, 15000));
       continue;
     }
@@ -203,5 +203,5 @@ export async function runWeeklyAgentDrain(
     lastPlatformFinishMs.set(platform, now());
     count++;
   }
-  return 'drain-limit';
+  return paused.size ? 'drain-paused' : 'drain-limit';
 }

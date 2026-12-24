@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { beforeAll, afterAll, it, expect, vi } from 'vitest';
+import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { setupTestEnv, obs, type TestEnv } from './helpers';
 import { planWeek } from '../src/weekly';
 import { runWeeklyAgent } from '../src/weeklyAgent';
@@ -15,7 +15,7 @@ const complete = (): ScrapeExecutionResult => ({
   pages: 1,
   message: null,
 });
-beforeAll(async () => {
+beforeEach(async () => {
   env = await setupTestEnv({
     weeklyEnabled: true,
     weeklyWorkers: JSON.stringify([
@@ -26,7 +26,7 @@ beforeAll(async () => {
   hub = 'http://localhost:' + new URL(address).port;
   env.app.server.on('request', (req) => calls.push(req.url ?? ''));
 });
-afterAll(async () => {
+afterEach(async () => {
   await env?.close();
 });
 

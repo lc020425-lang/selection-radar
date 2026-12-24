@@ -1,13 +1,18 @@
-import { policy, isTargetPaused, legacyWorkerDisabled } from './config';
+import { allowedSql, policy, isTargetPaused, legacyWorkerDisabled } from './config';
 import type { Platform } from '@radar/contracts';
 import type { Db, Tx } from './db';
 import { conflict } from './http';
+import { isMarketPaused, lockMarket, marketPausedSql } from './marketPause';
+
+export function legacyAllowedSql(alias: string, param: string) {
+  return `${allowedSql(alias, param)} AND NOT ${marketPausedSql(alias)}`;
+}
 
 export async function ensureRunnable(db: Db, id: number) {
   const { rows } = await db.query('SELECT platform,site,weekly_executor FROM tracks WHERE id=$1', [id]);
   const track = rows[0];
   if (!track) return;
-  ensureActiveMarket(db, track.platform, track.site);
+  await ensureActiveMarket(db, track.platform, track.site);
   const config = policy(db);
   if (config.disableLocalScraper && legacyWorkerDisabled(config)) throw conflict('中枢已停用旧采集入口');
   if (track.weekly_executor) throw conflict('已分配周任务的轨道不能使用旧采集入口');
@@ -20,9 +25,11 @@ export function ensureLocal(db: Db) {
   if (policy(db).disableLocalScraper) throw conflict('本机采集已禁用');
 }
 
-export function ensureActiveMarket(db: Db, platform: string, site: string) {
+export async function ensureActiveMarket(db: Db, platform: string, site: string, tx?: Tx) {
   if (isTargetPaused(policy(db), platform, site))
     throw conflict('该平台站点已暂停采集，历史数据保留中');
+  if (tx) await lockMarket(tx, { platform, site });
+  if (await isMarketPaused(tx ?? db, { platform, site })) throw conflict('该市场已暂停，停止采集');
 }
 
 export interface LegacyRun {
@@ -59,6 +66,6 @@ export async function lockLegacyRun(
       (expected?.platform && expected.platform !== run.platform) ||
       (expected?.site && expected.site.trim().toUpperCase() !== run.site.trim().toUpperCase()))
     throw conflict('任务已结束、租约已失效或轨道不匹配');
-  ensureActiveMarket(db, run.platform, run.site);
+  await ensureActiveMarket(db, run.platform, run.site, tx);
   return run;
 }

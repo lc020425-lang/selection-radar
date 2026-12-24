@@ -1,5 +1,5 @@
-import { policy, pausedKeys, allowedSql, legacyWorkerDisabled } from '../config';
-import { ensureLegacyWorker, ensureRunnable, lockLegacyRun } from '../collectionPolicy';
+import { policy, pausedKeys, legacyWorkerDisabled } from '../config';
+import { ensureActiveMarket, ensureLegacyWorker, ensureRunnable, legacyAllowedSql, lockLegacyRun } from '../collectionPolicy';
 import { conflict } from '../http';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
@@ -149,7 +149,7 @@ export async function enqueueRemoteBatchTracks(
   ensureLegacyWorker(db);
   const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
   const params: unknown[] = [pausedKeys(policy(db))];
-  conds.push(allowedSql('t','$1'));
+  conds.push(legacyAllowedSql('t','$1'));
 
   if (input.trackIds && input.trackIds.length > 0) {
     params.push(input.trackIds);
@@ -282,7 +282,7 @@ export async function leaseNextTaskForWorker(
        WHERE t.weekly_executor IS NULL AND t.enabled = TRUE
          AND t.archived_at IS NULL
          AND t.next_due_at <= now()
-         AND NOT (t.platform = ANY($1::text[])) AND ${allowedSql('t','$2')}
+         AND NOT (t.platform = ANY($1::text[])) AND ${legacyAllowedSql('t','$2')}
          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.track_id = t.id AND r.status = 'leased')
        ORDER BY t.priority DESC, t.next_due_at ASC, t.id ASC
        LIMIT 1`,
@@ -307,12 +307,13 @@ export async function leaseNextTaskForWorker(
     }>(
       `SELECT id, platform, site, name, url, target_count, max_pages
        FROM tracks t
-       WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL AND ${allowedSql('t','$2')}
+       WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL AND ${legacyAllowedSql('t','$2')}
        FOR UPDATE SKIP LOCKED`,
       [chosenId,pausedKeys(policy(db))],
     );
     const track = trRes.rows[0];
     if (!track) return { leased: false };
+    await ensureActiveMarket(db, track.platform, track.site, tx);
 
     const active = await tx.query(`SELECT id FROM runs WHERE track_id = $1 AND status = 'leased' LIMIT 1`, [track.id]);
     if (active.rows[0]) return { leased: false };
