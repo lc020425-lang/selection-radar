@@ -1,5 +1,5 @@
 import { policy, pausedKeys, allowedSql } from '../config';
-import { ensureRunnable, ensureLocal } from '../collectionPolicy';
+import { ensureRunnable, ensureLocal, ensureLegacyWorker } from '../collectionPolicy';
 import type {
   BatchQueueStatus,
   BatchRunRequest,
@@ -1012,7 +1012,7 @@ export async function executeTrackRun(
           nodeId: 0,
           rates,
           timeZone: opts.timeZone,
-          passiveEnabled: true,
+          passiveEnabled: false,
         },
       );
       for (const it of freshOnly) flushedRank.set(it.externalId, batchRank);
@@ -1532,8 +1532,10 @@ export async function resumePausedBatchRuns(
 ): Promise<{ resumed: number; status: BatchQueueStatus }> {
   const cfgCheck = await loadScraperConfig(db);
   if (cfgCheck.engine === 'remote_worker') {
+    ensureLegacyWorker(db);
     return resumeRemotePausedTracks(opts.platform);
   }
+  ensureLocal(db);
   const toResume = opts.platform
     ? batchState.pausedQueue.filter((item) => item.platform === opts.platform)
     : [...batchState.pausedQueue];

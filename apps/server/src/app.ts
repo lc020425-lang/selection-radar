@@ -100,7 +100,7 @@ import { getSettings, loadRates, logEvent, saveSettings } from './services/setti
 import { listShops } from './services/shops';
 import { createUser, deleteUser, listUsers, updateUser } from './services/users';
 
-import { ensureLocal } from './collectionPolicy';
+import { ensureLocal, ensureLegacyWorker } from './collectionPolicy';
 import { purgeCollection } from './services/purge';
 import { bindPolicy } from './config';
 import { registerWeekly, registerWeeklyAdmin } from './weekly';
@@ -528,7 +528,8 @@ export async function buildApp({ db, config }: AppDeps): Promise<FastifyInstance
     r.post('/api/tracks/:id/run-now', async (req) => {
       const { id } = parse(idParam, req.params);
       const scraperCfg = await loadScraperConfig(db);
-      if (scraperCfg.engine !== 'remote_worker') ensureLocal(db);
+      if (scraperCfg.engine === 'remote_worker') ensureLegacyWorker(db);
+      else ensureLocal(db);
       if (!(await runTrackNow(db, id))) throw notFound('任务不存在');
       if (scraperCfg.engine === 'remote_worker') {
         await enqueueSingleTrackForRemoteWorker(db, id);

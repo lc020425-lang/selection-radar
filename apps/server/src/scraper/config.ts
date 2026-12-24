@@ -9,6 +9,7 @@ import type {
 } from '@radar/contracts';
 import { randomToken } from '../auth/crypto';
 import type { Queryable } from '../db';
+import { legacyWorkerDisabled, policy } from '../config';
 import { validateSafeWebhookUrl } from './gateCenter';
 
 export interface StoredScraperConfig {
@@ -74,7 +75,7 @@ export async function loadScraperConfig(db: Queryable): Promise<StoredScraperCon
 
   let hubWorkerToken = isValidHubWorkerToken(v.hubWorkerToken) ? v.hubWorkerToken.trim() : '';
   let dirtyToken = false;
-  if (!hubWorkerToken) {
+  if (!hubWorkerToken && !legacyWorkerDisabled(policy(db))) {
     // 兼容存量库：若之前已为远程采集机配置过令牌，自动平滑迁移一次避免已有采集机断联
     const legacy = await db
       .query<{ token: string | null }>(`SELECT value->>'rpaToken' AS token FROM settings WHERE key = 'yingdao'`)
@@ -208,7 +209,7 @@ export async function saveScraperConfig(db: Queryable, patch: ScraperConfigUpdat
   return next;
 }
 
-export function toPublicScraperConfig(cfg: StoredScraperConfig): ScraperPublicConfig {
+export function toPublicScraperConfig(cfg: StoredScraperConfig, legacyDisabled = false): ScraperPublicConfig {
   return {
     engine: cfg.engine,
     autoSchedule: cfg.autoSchedule,
@@ -235,7 +236,7 @@ export function toPublicScraperConfig(cfg: StoredScraperConfig): ScraperPublicCo
     hasWorkerToken: Boolean(cfg.workerToken),
     workerTokenMasked: maskSecret(cfg.workerToken),
     workerLabel: cfg.workerLabel,
-    hubWorkerToken: cfg.hubWorkerToken,
+    hubWorkerToken: legacyDisabled ? '' : cfg.hubWorkerToken,
     apiProvider: cfg.apiProvider,
     apiConfigured: isCommercialApiConfigured(cfg),
     hasApiKey: Boolean(cfg.apiKey),

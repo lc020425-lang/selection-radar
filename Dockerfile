@@ -22,7 +22,7 @@ RUN pnpm --filter @radar/web build \
 FROM node:22-bookworm-slim AS hub
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/* && echo '{"type":"module"}' > package.json
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3380 PUBLIC_DIR=/app/public DISABLE_LOCAL_SCRAPER=true
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3380 PUBLIC_DIR=/app/public RADAR_HUB=true DISABLE_LOCAL_SCRAPER=true DISABLE_LEGACY_WORKER=true
 COPY --from=build /out/node_modules ./node_modules
 COPY --from=build --chown=node:node /src/apps/server/dist ./dist
 COPY --from=build --chown=node:node /src/apps/web/dist ./public

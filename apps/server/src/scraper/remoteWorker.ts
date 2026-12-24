@@ -1,5 +1,6 @@
-import { policy, pausedKeys, allowedSql } from '../config';
-import { ensureRunnable } from '../collectionPolicy';
+import { policy, pausedKeys, allowedSql, legacyWorkerDisabled } from '../config';
+import { ensureLegacyWorker, ensureRunnable, lockLegacyRun } from '../collectionPolicy';
+import { conflict } from '../http';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import type {
@@ -16,7 +17,7 @@ import type {
 } from '@radar/contracts';
 import type { Db } from '../db';
 import { withTx } from '../db';
-import { ingestBatch } from '../services/ingest';
+import { ingestInTransaction } from '../services/ingest';
 import { completeScrapeRun } from '../services/runs';
 import { getSettings, loadRates, logEvent } from '../services/settings';
 import { loadScraperConfig, type StoredScraperConfig } from './config';
@@ -127,7 +128,8 @@ export function getHubRemoteBatchStatus(): BatchQueueStatus {
 }
 
 export async function enqueueSingleTrackForRemoteWorker(db: Db, trackId: number): Promise<void> {
-  await ensureRunnable(db,trackId);
+  ensureLegacyWorker(db);
+  await ensureRunnable(db, trackId);
   const { rows } = await db.query<{ id: number; platform: Platform; name: string }>(
     `SELECT id, platform, name FROM tracks WHERE id = $1 AND archived_at IS NULL AND weekly_executor IS NULL`,
     [trackId],
@@ -144,6 +146,7 @@ export async function enqueueRemoteBatchTracks(
   db: Db,
   input: BatchRunRequest,
 ): Promise<{ enqueued: number; status: BatchQueueStatus }> {
+  ensureLegacyWorker(db);
   const conds: string[] = ['t.weekly_executor IS NULL', 't.archived_at IS NULL', 't.enabled = TRUE'];
   const params: unknown[] = [pausedKeys(policy(db))];
   conds.push(allowedSql('t','$1'));
@@ -249,6 +252,7 @@ export async function leaseNextTaskForWorker(
   db: Db,
   input: { workerId: string; workerLabel: string; busyPlatforms: Platform[] },
 ): Promise<LeasedWorkerTask> {
+  ensureLegacyWorker(db);
   const busySet = new Set(input.busyPlatforms);
   const [scraperCfg, settings] = await Promise.all([loadScraperConfig(db), getSettings(db)]);
 
@@ -386,64 +390,33 @@ export async function handleWorkerProgressReport(
     };
   },
 ): Promise<{ ok: boolean; cancelRequested: boolean }> {
-  if (input.batchItems && input.batchItems.items.length > 0) {
-    const rates = await loadRates(db);
-    await ingestBatch(
-      db,
-      {
-        runId: input.runId,
-        platform: input.batchItems.platform,
-        site: input.batchItems.site,
-        source: input.batchItems.source,
-        pageUrl: input.batchItems.pageUrl,
+  return withTx(db, async (tx) => {
+    const batch = input.batchItems;
+    const run = await lockLegacyRun(db, tx, input.runId, batch);
+    if (run.cancel_requested) return { ok: true, cancelRequested: true };
+
+    if (batch?.items.length) {
+      await ingestInTransaction(tx, {
+        ...batch, runId: run.id, platform: run.platform, site: run.site.trim(),
         capturedAt: new Date().toISOString(),
-        items: input.batchItems.items,
-      },
-      {
-        nodeId: 0,
-        rates,
-        timeZone,
-        passiveEnabled: true,
-      },
+      }, { nodeId: 0, rates: await loadRates(tx), timeZone, passiveEnabled: false });
+    }
+
+    const updated = await tx.query(
+      `UPDATE runs SET heartbeat_at=clock_timestamp(),
+          lease_expires_at=GREATEST(lease_expires_at,clock_timestamp()+interval '5 minutes'),
+          pages=GREATEST(pages,$2), observed_count=GREATEST(observed_count,$3),
+          bit_profile_name=COALESCE($4,bit_profile_name),progress=$5::jsonb
+       WHERE id=$1 AND status='leased' AND lease_expires_at>clock_timestamp()`,
+      [run.id, input.page, input.observed, input.workerNodeSummary?.slice(0,120) ?? null,
+       JSON.stringify({
+         state: input.state, page: input.page, scrolls: input.scrolls, observed: input.observed,
+         message: input.message, interactiveSessionId: null, waitUntil: null, recentItems: input.recentItems,
+       })],
     );
-  }
-
-  await db.query(
-    `UPDATE runs SET
-       heartbeat_at = now(),
-       lease_expires_at = GREATEST(lease_expires_at, now() + interval '5 minutes'),
-       pages = GREATEST(pages, $2),
-       observed_count = GREATEST(observed_count, $3),
-       bit_profile_name = COALESCE($4, bit_profile_name),
-       progress = $5::jsonb
-     WHERE id = $1 AND status = 'leased'`,
-    [
-      input.runId,
-      input.page,
-      input.observed,
-      input.workerNodeSummary ? input.workerNodeSummary.slice(0, 120) : null,
-      JSON.stringify({
-        state: input.state,
-        page: input.page,
-        scrolls: input.scrolls,
-        observed: input.observed,
-        message: input.message,
-        interactiveSessionId: null,
-        waitUntil: null,
-        recentItems: input.recentItems,
-      }),
-    ],
-  );
-
-  const cur = await db.query<{ status: string; cancel_requested: boolean }>(
-    `SELECT status, cancel_requested FROM runs WHERE id = $1`,
-    [input.runId],
-  );
-  const row = cur.rows[0];
-  return {
-    ok: true,
-    cancelRequested: !row || row.status !== 'leased' || Boolean(row.cancel_requested),
-  };
+    if (!updated.rowCount) throw conflict('采集租约已过期');
+    return { ok: true, cancelRequested: false };
+  });
 }
 
 export async function handleWorkerGateReport(
@@ -500,20 +473,6 @@ export async function handleWorkerFinishReport(
     exitLabel?: string;
   },
 ): Promise<{ ok: boolean; status: string; accepted: number }> {
-  if (input.workerNodeSummary || input.exitLabel) {
-    await db.query(
-      `UPDATE runs SET
-         bit_profile_name = COALESCE($2, bit_profile_name),
-         exit_ip = COALESCE($3, exit_ip)
-       WHERE id = $1`,
-      [
-        input.runId,
-        input.workerNodeSummary ? input.workerNodeSummary.slice(0, 120) : null,
-        input.exitLabel ? input.exitLabel.slice(0, 160) : null,
-      ],
-    );
-  }
-
   const written = await completeScrapeRun(
     db,
     {
@@ -527,6 +486,8 @@ export async function handleWorkerFinishReport(
       reason: input.reason,
       message: input.message,
       items: input.remainingItems,
+      profileLabel: input.workerNodeSummary?.slice(0, 120),
+      exitIp: input.exitLabel?.slice(0, 160),
     },
     timeZone,
   );
@@ -587,9 +548,10 @@ const workerClientState = {
 
 export async function getWorkerBridgeStatus(db: Db): Promise<WorkerBridgeStatus> {
   const cfg = await loadScraperConfig(db);
+  const enabled = !legacyWorkerDisabled(policy(db)) && cfg.workerBridgeEnabled;
   return {
-    enabled: cfg.workerBridgeEnabled,
-    connected: cfg.workerBridgeEnabled && workerClientState.connected,
+    enabled,
+    connected: enabled && workerClientState.connected,
     hubUrl: cfg.workerHubUrl,
     workerLabel: cfg.workerLabel,
     activeRemoteRuns: workerClientState.activeRemoteRuns.size,

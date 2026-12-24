@@ -2,6 +2,8 @@ import type { IngestResult, Observation, ObservationBatch } from '@radar/contrac
 import { resolveProductCategory, toUsd } from '@radar/domain';
 import type { Db, Tx } from '../db';
 import { withTx } from '../db';
+import { ensureActiveMarket, lockLegacyRun } from '../collectionPolicy';
+import { conflict } from '../http';
 import { chineseTitleFromSource, isGenericTitle } from './titles';
 
 export interface IngestContext {
@@ -216,7 +218,14 @@ async function upsertProduct(
 }
 
 export async function ingestBatch(db: Db, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
-  return withTx(db, (tx) => ingestInTransaction(tx, batch, ctx));
+  return withTx(db, async (tx) => {
+    ensureActiveMarket(db, batch.platform, batch.site);
+    if (batch.runId) {
+      const run = await lockLegacyRun(db, tx, batch.runId, batch);
+      if (run.cancel_requested) throw conflict('任务已取消');
+    }
+    return ingestInTransaction(tx, batch, ctx);
+  });
 }
 
 export async function ingestInTransaction(tx: Tx, batch: ObservationBatch, ctx: IngestContext): Promise<IngestResult> {
@@ -234,6 +243,7 @@ export async function ingestInTransaction(tx: Tx, batch: ObservationBatch, ctx: 
         run = null;
       }
     }
+    if (batch.runId && !run) throw conflict('任务或站点不匹配，不能转为被动入库');
     if (!run && !ctx.passiveEnabled) {
       return { accepted: 0, rejected: items.length, runAccepted: null, targetReached: false, runActive: !batch.runId };
     }
@@ -305,10 +315,11 @@ export async function ingestInTransaction(tx: Tx, batch: ObservationBatch, ctx: 
            observed_count = observed_count + $2,
            accepted_count = (SELECT count(DISTINCT product_id) FROM observations WHERE run_id = $1 AND page IS NOT NULL),
            heartbeat_at = now()
-         WHERE id = $1 RETURNING accepted_count AS accepted`,
+         WHERE id = $1 AND lease_expires_at > clock_timestamp() AND NOT cancel_requested RETURNING accepted_count AS accepted`,
         [run.id, items.length],
       );
-      runAccepted = rows[0]?.accepted ?? 0;
+      if (!rows[0]) throw conflict('任务已取消或租约过期');
+      runAccepted = rows[0].accepted;
     }
 
     return {

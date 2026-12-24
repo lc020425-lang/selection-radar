@@ -34,11 +34,15 @@ export interface Config {
   disableJobs: boolean;
   pausedTargets: string[];
   disableLocalScraper?: boolean;
+  disableLegacyWorker?: boolean;
   weeklyEnabled?: boolean;
   weeklyWorkers?: string;
 }
 
 export function loadConfig(env: Partial<Config> = {}): Config {
+  const hubOnly = str('RADAR_HUB') === 'true';
+  const legacy = str('DISABLE_LEGACY_WORKER');
+  const disableLegacyWorker = legacy === '' ? undefined : legacy !== 'false';
   return {
     databaseUrl: str('DATABASE_URL', 'postgresql://radar:radar@127.0.0.1:5440/radar'),
     host: str('HOST', '127.0.0.1'),
@@ -58,7 +62,8 @@ export function loadConfig(env: Partial<Config> = {}): Config {
       .split(',')
       .map((x) => x.trim().toLowerCase())
       .filter(Boolean),
-    disableLocalScraper: str('DISABLE_LOCAL_SCRAPER') === 'true',
+    disableLocalScraper: hubOnly || str('DISABLE_LOCAL_SCRAPER') === 'true',
+    disableLegacyWorker: hubOnly || disableLegacyWorker,
     weeklyEnabled: str('WEEKLY_ENABLED') === 'true',
     weeklyWorkers: str('WEEKLY_WORKERS', '[]'),
     disableJobs: str('DISABLE_JOBS') === 'true',
@@ -67,7 +72,10 @@ export function loadConfig(env: Partial<Config> = {}): Config {
 }
 
 // Each pool serves one application, including isolated test instances and MCP calls.
-type Policy = Pick<Config, 'pausedTargets' | 'disableLocalScraper'>;
+type Policy = Pick<Config, 'pausedTargets' | 'disableLocalScraper' | 'disableLegacyWorker'>;
+export function legacyWorkerDisabled(config: Policy): boolean {
+  return config.disableLegacyWorker ?? !!config.disableLocalScraper;
+}
 const policies = new WeakMap<object, Policy>();
 export function bindPolicy(db: object, config: Policy) {
   policies.set(db, config);

@@ -23,7 +23,7 @@ services:
       target: ${RADAR_BUILD_TARGET:-full}
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
-    image: selection-radar:3
+    image: ${RADAR_IMAGE:-selection-radar:3}
     restart: unless-stopped
     shm_size: '1gb'
     depends_on:
@@ -40,6 +40,8 @@ services:
       WEEKLY_WORKERS: ${WEEKLY_WORKERS:-[]}
       PAUSED_TARGETS: ${PAUSED_TARGETS:-}
       DISABLE_LOCAL_SCRAPER: ${DISABLE_LOCAL_SCRAPER:-false}
+      DISABLE_LEGACY_WORKER: ${DISABLE_LEGACY_WORKER:-}
+      DISABLE_JOBS: ${DISABLE_JOBS:-false}
       COOKIE_SECURE: ${COOKIE_SECURE:-auto}
     volumes:
       - profiles:/app/data/profiles
